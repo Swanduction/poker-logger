@@ -2,16 +2,18 @@
 
 ## Project
 
-<!-- Replace each line, then delete this comment. Keep this section short: it loads every turn. -->
-
-- **What**: <one sentence: what this project is and who it is for>
-- **Done looks like**: <what a finished change must achieve, in the user's terms>
-- **Layout**: <only what a name doesn't show: the module that owns a responsibility its name doesn't suggest, or why something lives where it does; one line each. Nothing to say: delete this line>
+- **What**: a private, phone-first web app where one player sees and logs their live poker results. The player's Google Sheet is the only database.
+- **Done looks like**: the player can do it on their phone in a few taps, the figures are right to the cent, and the sheet still works without the app.
+- **Layout**:
+  - `src/sheet/`: the only code that knows tabs, columns and Google. `index.ts` is its interface, `rows.ts` the rules for a readable row, `fake.ts` the in-memory sheet that development and tests use.
+  - `src/server/main.ts` is the only file that reads settings; `access.ts` decides who gets in; `answers.ts` holds the types the server and the page share.
+  - `tests/sheet-contract.ts` runs against every sheet implementation. `tests/harness.ts` (API tests) and `e2e/serve.ts` (browser tests) start the real server on a fake sheet.
 
 ## Run
 
-- **Start**: n/a
-- **Smoke test**: n/a
+- **Start**: `POKER_LOGGER_DEV_LOGIN=1 pnpm start`, then open http://127.0.0.1:4300. It uses the fake sheet; `POKER_LOGGER_PORT` picks another port.
+- **Smoke test**: open the page at phone width. It shows "Made-up data" and a list of Sessions, newest first, starting with Dec 12, 2026 and a Result of $655.
+- **Browser tests**: `pnpm e2e` (CI-only in `scripts/check`).
 
 <!-- starter:begin -->
 ## Agent docs

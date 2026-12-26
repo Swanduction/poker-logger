@@ -8,3 +8,10 @@ CLAUDE.local.md
 !.env.example
 __pycache__/
 # starter:end
+
+node_modules/
+dist/
+.angular/
+*.tsbuildinfo
+test-results/
+playwright-report/

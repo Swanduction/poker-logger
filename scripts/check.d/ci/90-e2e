@@ -1,0 +1,6 @@
+#!/bin/sh
+# The browser tests in e2e/, against the page `pnpm e2e` builds first. CI-only: they
+# build the page and start Chromium (scripts/setup.d/82-playwright-chromium installs
+# it). One worker: playwright.config.ts.
+cd "$(dirname "$0")/../../.." || exit 1
+exec pnpm run --silent e2e

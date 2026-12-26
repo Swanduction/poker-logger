@@ -1,0 +1,106 @@
+// The fake sheet: the contract every ResultsSheet meets, then the controls only the
+// fake has, which tests use to change rows, fail calls and hold them open.
+import { describe, expect, it } from 'vitest';
+import { createFakeSheet, type FakeSeed } from '../src/sheet/fake.ts';
+import { SheetError } from '../src/sheet/index.ts';
+import { describeSheetContract, type SheetDriver } from './sheet-contract.ts';
+
+async function openFakeDriver(seed?: FakeSeed): Promise<SheetDriver> {
+  const sheet = createFakeSheet(seed);
+  return {
+    sheet,
+    putRows: async (tab, rows) => sheet.putRows(tab, rows),
+    changeRow: async (tab, row, cells) => sheet.changeRow(tab, row, cells),
+    cleanUp: async () => {}, // each test has its own fake
+  };
+}
+
+describeSheetContract('The fake sheet, empty', () => openFakeDriver());
+describeSheetContract('The fake sheet, with rows already there', () =>
+  openFakeDriver({
+    sessions: [
+      ['2025-01-03', 4, 200],
+      [null, null, null],
+      ['2025-01-04', 'x', 5],
+    ],
+    transfers: [['2025-01-01', 1000]],
+  }),
+);
+
+const session = { date: '2025-01-05', hours: 4, resultCents: 100 };
+
+describe("The fake sheet's failures", () => {
+  it('fails the next call as not having happened, once', async () => {
+    const sheet = createFakeSheet();
+    sheet.failNext('did-not-happen');
+
+    const failed = sheet.addSession(session);
+
+    await expect(failed).rejects.toBeInstanceOf(SheetError);
+    await expect(failed).rejects.toMatchObject({ failure: 'did-not-happen' });
+    expect(sheet.rows('sessions')).toEqual([]);
+    expect(await sheet.addSession(session)).toMatchObject({ kind: 'added' });
+  });
+
+  it.each([
+    { how: 'unknown-and-written', rows: [['2025-01-05', 4, 1]] },
+    { how: 'unknown-and-not-written', rows: [] },
+  ] as const)('fails the next write as $how, letting reads through', async ({ how, rows }) => {
+    const sheet = createFakeSheet();
+    sheet.failNext(how);
+    await sheet.read();
+
+    await expect(sheet.addSession(session)).rejects.toMatchObject({ failure: 'outcome-unknown' });
+
+    expect(sheet.rows('sessions')).toEqual(rows);
+    expect(sheet.writes).toBe(rows.length);
+  });
+
+  it('can fail an edit with the row written', async () => {
+    const sheet = createFakeSheet({ transfers: [['2025-01-01', 10]] });
+    sheet.failNext('unknown-and-written');
+
+    await expect(
+      sheet.editTransfer(2, { date: '2025-01-01', amountCents: 1000 }, { date: '2025-01-01', amountCents: 2000 }),
+    ).rejects.toMatchObject({ failure: 'outcome-unknown' });
+
+    expect(sheet.rows('transfers')).toEqual([['2025-01-01', 20]]);
+  });
+
+  it('can aim a failure at the next read, letting writes through', async () => {
+    const sheet = createFakeSheet();
+    sheet.failNext('did-not-happen', 'read');
+
+    expect(await sheet.addSession(session)).toMatchObject({ kind: 'added' });
+    await expect(sheet.read()).rejects.toMatchObject({ failure: 'did-not-happen' });
+  });
+});
+
+describe("The fake sheet's held calls", () => {
+  it('holds a write after its checks and before it writes', async () => {
+    const sheet = createFakeSheet();
+    const held = sheet.holdNext('write');
+    const adding = sheet.addSession(session);
+    await held.reached;
+    expect(sheet.rows('sessions')).toEqual([]);
+
+    // Its matching-row check is behind it, so an identical row can now slip in.
+    expect(await sheet.addSession(session)).toMatchObject({ kind: 'added' });
+    held.release();
+
+    expect(await adding).toMatchObject({ kind: 'added' });
+    expect(sheet.rows('sessions')).toHaveLength(2);
+  });
+
+  it('holds a read, which then answers with the rows as they were when it began', async () => {
+    const sheet = createFakeSheet({ sessions: [['2025-01-03', 4, 200]] });
+    const held = sheet.holdNext('read');
+    const reading = sheet.read();
+    await held.reached;
+
+    sheet.changeRow('sessions', 2, ['2025-01-03', 9, 200]);
+    held.release();
+
+    expect((await reading).sessions).toMatchObject([{ hours: 4 }]);
+  });
+});

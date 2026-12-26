@@ -21,3 +21,15 @@ Money moved into or out of the **Bankroll** for a reason other than playing; pos
 
 **Hourly Rate**:
 **Profit** divided by hours played, over the same set of **Sessions**.
+
+**Matching Row**:
+A row that already holds exactly the values about to be added: the same date, hours and **Result** for a **Session**, or the same date and amount for a **Transfer**.
+
+**Unreadable Row**:
+A row of the player's sheet that holds something but not a whole **Session** or **Transfer**, such as one with no hours. It is named to the player and left out of every figure. A blank row is not one.
+
+**EWMA**:
+The smoothed **Hourly Rate**: a running average over all **Sessions** in date order that weighs recent hours more.
+
+**Smoothing Rate**:
+How strongly the **EWMA** follows recent hours: a number between 0 and 1 that the player keeps in the sheet.

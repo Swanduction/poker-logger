@@ -1,0 +1,95 @@
+/* The page's styles, all of them: the components keep none of their own. */
+:root {
+  font-family: system-ui, sans-serif;
+  color-scheme: light dark;
+  --felt: #14532d;
+  --line: light-dark(#d9dedb, #2f3833);
+  --muted: light-dark(#55605a, #a3ada7);
+  --won: light-dark(#15703a, #5fd38d);
+  --lost: light-dark(#b3261e, #ff8f86);
+  --page: light-dark(#f7f9f8, #111613);
+}
+body {
+  margin: 0;
+  background: var(--page);
+}
+/* The components' own elements wrap the blocks below; they lay out as blocks too. */
+app-root,
+session-list {
+  display: block;
+}
+main {
+  max-width: 64rem;
+  margin: 0 auto;
+  padding: 1rem;
+}
+h2 {
+  font-size: 1.1rem;
+  margin: 0 0 0.5rem;
+}
+button {
+  font: inherit;
+  min-height: 2.75rem; /* a comfortable tap */
+  padding: 0 1rem;
+}
+.muted {
+  color: var(--muted);
+}
+
+/* The header, and the mark that says the data isn't real. */
+.page-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.75rem 1rem;
+  background: var(--felt);
+  color: #fff;
+}
+.page-header h1 {
+  font-size: 1.2rem;
+  margin: 0;
+}
+.made-up {
+  margin: 0;
+  padding: 0.2rem 0.6rem;
+  border-radius: 999px;
+  background: #fde68a;
+  color: #422006;
+  font-size: 0.85rem;
+  font-weight: 600;
+}
+
+.load-error {
+  border: 1px solid var(--lost);
+  border-radius: 0.5rem;
+  padding: 0 1rem 1rem;
+  margin-bottom: 1rem;
+}
+
+/* Tables: Sessions. */
+table {
+  width: 100%;
+  border-collapse: collapse;
+}
+th,
+td {
+  text-align: left;
+  padding: 0.6rem 0.25rem;
+  border-bottom: 1px solid var(--line);
+}
+th {
+  color: var(--muted);
+  font-size: 0.85rem;
+  font-weight: 500;
+}
+.number {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.won {
+  color: var(--won);
+}
+.lost {
+  color: var(--lost);
+}

@@ -1,0 +1,98 @@
+// The fixture every browser test uses: `import { expect, test } from './serve.ts'`. Each
+// test gets its own real server, serving the built page over a fake sheet, as `app`.
+// `page.goto('/')` opens it. `test.use({ seed: { sessions: [...] } })` seeds the sheet.
+//
+// The server lets the browser in by the development login, because the header Playwright
+// can add doesn't reach the request that registers a service worker. Trouble (a refusal,
+// a 502, no answer, a stopped server) is made by the server too, not by Playwright's
+// request routing, which a service worker bypasses.
+import { test as base } from '@playwright/test';
+import type { MiddlewareHandler } from 'hono';
+import { refuseAccess } from '../src/server/access.ts';
+import { startServer, type RunningServer } from '../src/server/server.ts';
+import { createFakeSheet, type FakeSeed, type FakeSheet } from '../src/sheet/fake.ts';
+
+/**
+ * Which requests: those whose path starts with this ('/api' for the API's, '/' for all),
+ * or that this accepts.
+ */
+export type Which = string | ((request: Request) => boolean);
+
+export interface App {
+  /** e.g. http://127.0.0.1:41234; the same after a stop and start. */
+  url: string;
+  /** The sheet behind the server, to seed, change, fail or hold. It outlives a stop. */
+  sheet: FakeSheet;
+  /** Every request that reached the server, oldest first. */
+  requests: { method: string; path: string }[];
+  /** Refuses access from now on, as to someone else's account. */
+  refuseAccess(): void;
+  /** Answers these requests (default: all) with 502 from now on, as Tailscale does when the app is down. */
+  answer502(which?: Which): void;
+  /** Leaves these requests (default: all) unanswered from now on, as when the PC is asleep. */
+  leaveUnanswered(which?: Which): void;
+  /** Ends whichever of the three above is on. A request already left unanswered stays so. */
+  answerNormally(): void;
+  /** Stops the server, dropping its connections. */
+  stop(): Promise<void>;
+  /** Starts it again on the same port, serving `pageDir`'s build if given, else the same one. */
+  start(options?: { pageDir?: string }): Promise<void>;
+}
+
+export const test = base.extend<{ app: App; seed: FakeSeed }>({
+  seed: [{}, { option: true }],
+
+  app: async ({ seed }, use) => {
+    const sheet = createFakeSheet(seed);
+    const requests: App['requests'] = [];
+    let trouble: MiddlewareHandler | null = null;
+    const intercept: MiddlewareHandler = async (c, next) => {
+      requests.push({ method: c.req.method, path: c.req.path });
+      return trouble === null ? next() : trouble(c, next);
+    };
+
+    /** Answers the requests `which` names with `answer`, and the rest as usual. */
+    const troubleFor = (which: Which, answer: () => Promise<Response>) => {
+      trouble = async (c, next) => {
+        const picked = typeof which === 'string' ? c.req.path.startsWith(which) : which(c.req.raw);
+        return picked ? answer() : next();
+      };
+    };
+
+    let pageDir: string | undefined;
+    const launch = (port: number) =>
+      startServer({ sheet, access: { devLogin: true }, port, pageDir, closeGraceMs: 0, intercept });
+    let server: RunningServer | null = await launch(0);
+    const { url } = server;
+
+    const stop = async () => {
+      await server?.close();
+      server = null;
+    };
+    await use({
+      url,
+      sheet,
+      requests,
+      refuseAccess: () => {
+        trouble = async (c) => refuseAccess(c);
+      },
+      answer502: (which = '/') =>
+        troubleFor(which, async () => new Response('Bad Gateway', { status: 502 })),
+      leaveUnanswered: (which = '/') => troubleFor(which, () => new Promise(() => {})),
+      answerNormally: () => {
+        trouble = null;
+      },
+      stop,
+      start: async (options = {}) => {
+        if (server !== null) throw new Error('the server is already running: stop() it first');
+        pageDir = options.pageDir ?? pageDir;
+        server = await launch(Number(new URL(url).port));
+      },
+    });
+    await stop();
+  },
+
+  baseURL: async ({ app }, use) => use(app.url),
+});
+
+export { expect } from '@playwright/test';

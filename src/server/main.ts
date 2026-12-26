@@ -1,0 +1,106 @@
+// The entry point `pnpm start` runs after building the page: reads the settings, opens
+// the sheet they name and starts the server. This is the only file that reads the
+// environment. A setting it can't honour stops it, exit 1, with a message naming the
+// setting. SIGINT (Ctrl+C) or SIGTERM closes the server and exits 0.
+import { createFakeSheet } from '../sheet/fake.ts';
+import type { ResultsSheet } from '../sheet/index.ts';
+import { MADE_UP } from '../sheet/made-up.ts';
+import type { Access } from './access.ts';
+import { startServer, type RunningServer } from './server.ts';
+
+const DEFAULT_PORT = 4300;
+
+/** Why the app can't start, for the person starting it. */
+class CannotStart extends Error {}
+
+type Environment = Record<string, string | undefined>;
+
+/** A setting's value, or undefined when it is unset or blank. */
+const setting = (env: Environment, name: string): string | undefined => env[name]?.trim() || undefined;
+
+/** POKER_LOGGER_PORT: the port on 127.0.0.1; 0 picks a free one. */
+function readPort(env: Environment): number {
+  const text = setting(env, 'POKER_LOGGER_PORT');
+  if (text === undefined) return DEFAULT_PORT;
+  if (!/^\d+$/.test(text) || Number(text) > 65535) {
+    throw new CannotStart(`POKER_LOGGER_PORT is ${text}, which is not a port (0 to 65535).`);
+  }
+  return Number(text);
+}
+
+/** POKER_LOGGER_SHEET: which sheet to use. */
+function readSheetKind(env: Environment): 'fake' | 'google' {
+  const kind = setting(env, 'POKER_LOGGER_SHEET') ?? 'fake';
+  if (kind !== 'fake' && kind !== 'google') {
+    throw new CannotStart(`POKER_LOGGER_SHEET is ${kind}; it can be fake or google.`);
+  }
+  return kind;
+}
+
+/**
+ * POKER_LOGGER_LOGIN: the one Tailscale account let in. POKER_LOGGER_DEV_LOGIN=1: also
+ * lets a browser on this PC in with no login, for made-up data only.
+ */
+function readAccess(env: Environment, sheetKind: 'fake' | 'google'): Access {
+  const login = setting(env, 'POKER_LOGGER_LOGIN');
+  const devLogin = setting(env, 'POKER_LOGGER_DEV_LOGIN') ?? '0';
+  if (devLogin !== '0' && devLogin !== '1') {
+    throw new CannotStart(`POKER_LOGGER_DEV_LOGIN is ${devLogin}; it can be 1 (on) or 0 (off).`);
+  }
+  if (devLogin === '1' && sheetKind !== 'fake') {
+    throw new CannotStart(
+      `POKER_LOGGER_DEV_LOGIN lets anyone on this PC in, so it can't be used with POKER_LOGGER_SHEET=${sheetKind}.`,
+    );
+  }
+  if (devLogin === '0' && login === undefined) {
+    throw new CannotStart(
+      'POKER_LOGGER_LOGIN is not set. Set it to your Tailscale login, or set POKER_LOGGER_DEV_LOGIN=1 for development.',
+    );
+  }
+  return { login, devLogin: devLogin === '1' };
+}
+
+function openSheet(kind: 'fake' | 'google'): ResultsSheet {
+  switch (kind) {
+    case 'fake':
+      return createFakeSheet(MADE_UP);
+    case 'google':
+      throw new CannotStart('POKER_LOGGER_SHEET=google is not built yet.');
+  }
+}
+
+async function start(env: Environment): Promise<RunningServer> {
+  const port = readPort(env);
+  const sheetKind = readSheetKind(env);
+  const access = readAccess(env, sheetKind);
+  const sheet = openSheet(sheetKind);
+  try {
+    return await startServer({ sheet, access, port });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'EADDRINUSE') throw err;
+    throw new CannotStart(
+      `port ${port} is taken (is poker-logger already running?). Set POKER_LOGGER_PORT to use another.`,
+    );
+  }
+}
+
+const server = await start(process.env).catch((err: unknown) => {
+  if (!(err instanceof CannotStart)) throw err;
+  console.error(`poker-logger: ${err.message}`);
+  process.exit(1);
+});
+
+for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+  process.once(signal, () => {
+    server.close().then(
+      () => process.exit(0),
+      (err: unknown) => {
+        console.error('poker-logger: stopping failed:', err);
+        process.exit(1);
+      },
+    );
+  });
+}
+
+// Last, so that whoever waits for this line can stop the app cleanly from then on.
+console.log(`poker-logger: Listening on ${server.url}`);
