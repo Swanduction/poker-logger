@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""Merge a pull request into main, then catch the main checkout up: the only way into
+main (docs/adr/0003). Running it is merging, which only the user authorises.
+
+    scripts/merge-pr [--no-wait] [--local-green] [--interval S] [--timeout S] <pr#>
+
+In order it:
+
+1. reads the PR. CLOSED: exit 1, changing nothing. Already MERGED: skip to step 5. A
+   PR whose base isn't main is refused (merge-pr is for main);
+2. with --local-green (GitHub Actions unavailable, e.g. out of minutes): runs
+   scripts/setup then scripts/check on the PR's head in a throwaway worktree, and on
+   green posts commit status `check` = success on that head; on red exits 1, nothing
+   posted;
+3. turns on squash auto-merge (`gh pr merge --squash --auto`): GitHub merges once the
+   required `check` passes on a head that is up to date with main. A PR behind main
+   is brought up to date first (`gh pr update-branch`), as the ruleset's strict check
+   requires; with --local-green the new head is checked again. With --no-wait it
+   stops here;
+4. reads the PR's state every --interval seconds (30) for up to --timeout (540),
+   updating it again whenever another merge leaves it behind. A failed read is tried
+   again only when workflow.can_pass says it can pass on a second try, or when it
+   timed out, at GH_READ or at what is left of the wait's deadline, whichever comes
+   first; any other ends the wait with exit 1, naming gh's message. Only GitHub
+   saying CLOSED is taken as closed.
+   CLOSED or conflicting with main: exit 1, nothing changed locally; not merged in
+   time: exit 3, run it again;
+5. once MERGED, catches up as the SessionStart hook does (workflow.catch_up): fetch,
+   fast-forward main when safe, prune finished worktrees;
+6. when main moved, sets the main checkout up again (workflow.set_up(): scripts/setup),
+   so dependencies the PR added are installed there. A failed setup exits 1, saying
+   what to run by hand; the PR stays merged.
+
+It is safe to run again after a timeout or an interrupted run: every step is
+idempotent. Each gh call it makes goes through workflow.gh_out() or gh_json() (the
+--local-green status post through workflow.post_check_status()), and each is bounded
+by workflow.gh_timeout() (GH_READ, GH_MERGE, GH_WRITE; STARTER_GH_TIMEOUT replaces
+each). Outside step 4's wait nothing is retried: any failed call, a timeout included,
+is exit 1. Inside it, only the PR reads it retries are also capped by what is left of
+--timeout (a read cut short is tried again, or ends the wait with exit 3). The branch
+update, the read after it and the --local-green status post keep their own bounds
+(GH_MERGE, GH_READ, GH_WRITE), and the --local-green check is not cut short, so a run
+can pass --timeout by up to those bounds and that check; a failure among them is that
+failure (exit 1), never still waiting. Run it in the background, as Waiting on CI in
+docs/agents/git-workflow.md says; the default wait (540s) bounds one run, so a PR
+still open ends it with exit 3: run it again.
+Exit: 0 merged (or auto-merge on, --no-wait), 1 refused or failed, 2 usage, 3 still
+waiting.
+"""
+import argparse
+import os
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / ".claude" / "hooks"))
+import workflow  # noqa: E402
+from workflow import MAIN, one_line  # noqa: E402
+
+CATCH_UP_SECONDS = 60
+FIELDS = "number,state,baseRefName,headRefName,headRefOid,mergeStateStatus"
+
+
+class Stop(Exception):
+    """Why it stopped; printed to stderr, exit 1."""
+
+
+class StillWaiting(Stop):
+    """Not merged yet within --timeout; printed to stderr, exit 3: run merge-pr again."""
+
+
+def say(line):
+    workflow.say(f"merge-pr: {line}")
+
+
+def read_pr(here, n, timeout):
+    """The PR's fields; raise as workflow.gh_json() does: GhFailed, GhTimeout at
+    timeout, or ValueError, each naming the read."""
+    return workflow.gh_json(here, "pr", "view", str(n), "--json", FIELDS, timeout=timeout)
+
+
+class Merger:
+    def __init__(self, opts, here):
+        self.opts = opts
+        self.n = opts.pr
+        self.here = here
+        self.main = workflow.main_checkout(here)
+        self.greened = set()  # heads it has checked locally
+
+    def out_of_time(self, failed=None):
+        why = (f"PR #{self.n} has not merged within {self.opts.timeout:g}s (--timeout): "
+               "main not fast-forwarded, nothing pruned; run merge-pr again to keep "
+               "waiting")
+        return why + (f"; the last read failed: {failed}" if failed else "")
+
+    def local_green(self, head):
+        if not self.opts.local_green or head in self.greened:
+            return
+        say(f"PR #{self.n}: --local-green: checking its head {head[:12]} locally")
+        code, _, err = workflow.git(self.main, "fetch", "--quiet", "origin", timeout=300)
+        if code != 0:
+            raise Stop(f"fetching origin failed: {one_line(err)}")
+        if not workflow.is_commit(self.main, head):
+            raise Stop(f"PR #{self.n}'s head {head[:12]} isn't on origin after a fetch")
+        if not workflow.check_locally(self.main, head, say):
+            raise Stop(f"PR #{self.n}: scripts/check failed locally on {head[:12]}; "
+                       "nothing posted, auto-merge not turned on")
+        why = workflow.post_check_status(
+            self.main, head, "scripts/check passed locally (merge-pr --local-green)")
+        if why:
+            raise Stop(f"PR #{self.n}: posting status check on {head[:12]} failed: {why}")
+        self.greened.add(head)
+        say(f"PR #{self.n}: scripts/check passed locally; posted status "
+            f"'{workflow.CHECK_CONTEXT}' = success on {head[:12]}")
+
+    def update(self, pr):
+        """Bring a PR behind main up to date; return its new state."""
+        say(f"PR #{self.n}: behind {MAIN}, updating it (gh pr update-branch)")
+        workflow.gh_out(self.here, "pr", "update-branch", str(self.n),
+                        timeout=workflow.gh_timeout(workflow.GH_MERGE))
+        return read_pr(self.here, self.n, timeout=workflow.gh_timeout(workflow.GH_READ))
+
+    def merge(self):
+        pr = read_pr(self.here, self.n, timeout=workflow.gh_timeout(workflow.GH_READ))
+        if pr.get("state") == "CLOSED":
+            raise Stop(f"PR #{self.n} was closed without merging: main not "
+                       "fast-forwarded, nothing pruned")
+        if pr.get("state") == "MERGED":
+            say(f"PR #{self.n}: already merged")
+            return self.finish()
+        if pr.get("baseRefName") != MAIN:
+            raise Stop(f"PR #{self.n} targets {pr.get('baseRefName')}, not {MAIN}; "
+                       "merge-pr only merges into main")
+        if pr.get("mergeStateStatus") == "BEHIND":
+            pr = self.update(pr)
+        self.local_green(pr.get("headRefOid") or "")
+        workflow.gh_out(self.here, "pr", "merge", str(self.n), "--squash", "--auto",
+                        timeout=workflow.gh_timeout(workflow.GH_MERGE))
+        say(f"PR #{self.n}: auto-merge is on: GitHub squash-merges it once '"
+            f"{workflow.CHECK_CONTEXT}' passes on an up-to-date head")
+        if self.opts.no_wait:
+            say(f"PR #{self.n}: not waiting (--no-wait): main not fast-forwarded, "
+                "nothing pruned")
+            return 0
+        self.wait()
+        say(f"PR #{self.n}: merged")
+        return self.finish()
+
+    def wait(self):
+        interval, limit = self.opts.interval, self.opts.timeout
+        say(f"PR #{self.n}: waiting for it to merge, checking every {interval:g}s for up "
+            f"to {limit:g}s")
+        deadline = workflow.Deadline(limit)
+        failed = None
+        while True:
+            if deadline.expired():
+                raise StillWaiting(self.out_of_time(failed))
+            try:  # only this read is capped by the wait (module docstring)
+                pr = read_pr(self.here, self.n,
+                             timeout=min(workflow.gh_timeout(workflow.GH_READ),
+                                         deadline.left()))
+                failed = None
+            except (RuntimeError, ValueError) as e:
+                if not (isinstance(e, workflow.GhTimeout) or workflow.can_pass(e)):
+                    raise Stop(f"PR #{self.n}: reading it in the wait failed, and asking "
+                               f"again can't help: {one_line(e)}") from None
+                failed = one_line(e)
+                say(f"PR #{self.n}: {failed}; trying again")
+                pr = None
+            if pr:
+                state, status = pr.get("state"), pr.get("mergeStateStatus")
+                if state == "MERGED":
+                    return
+                if state == "CLOSED":
+                    raise Stop(f"PR #{self.n} was closed without merging: main not "
+                               "fast-forwarded, nothing pruned")
+                if status == "DIRTY":
+                    raise Stop(f"PR #{self.n} conflicts with {MAIN}: merge {MAIN} into "
+                               "its branch, resolve, push, and run merge-pr again")
+                if status == "BEHIND":
+                    pr = self.update(pr)
+                    self.local_green(pr.get("headRefOid") or "")
+            deadline.sleep(interval)
+
+    def finish(self):
+        if self.opts.no_wait:
+            say(f"PR #{self.n}: not catching up (--no-wait)")
+            return 0
+        before = self.main_tip()
+        for line in workflow.catch_up(self.here, CATCH_UP_SECONDS):
+            say(f"catch-up: {line}")
+        if self.main_tip() != before and not workflow.set_up(self.main, say):
+            raise Stop(f"PR #{self.n} merged and {MAIN} is fast-forwarded, but "
+                       f"scripts/setup failed in {self.main}: fix it, then run "
+                       f"scripts/setup there by hand")
+        return 0
+
+    def main_tip(self):
+        return workflow.git(self.main, "rev-parse", "--verify", "--quiet",
+                            f"refs/heads/{MAIN}")[1].strip()
+
+
+def parse(argv):
+    p = argparse.ArgumentParser(
+        prog="scripts/merge-pr",
+        description="Squash-merge a PR into main, wait for it, then catch main up.")
+    p.add_argument("pr", type=int, help="the pull request's number")
+    p.add_argument("--no-wait", action="store_true",
+                   help="turn on auto-merge and stop: no wait, no catch-up")
+    p.add_argument("--local-green", action="store_true",
+                   help="GitHub Actions unavailable: run scripts/check locally on the "
+                        "PR's head and post status 'check' = success")
+    p.add_argument("--interval", type=float, default=30,
+                   help="seconds between reads of the PR's state (default 30)")
+    p.add_argument("--timeout", type=float, default=540,
+                   help="seconds to wait for the merge (default 540; exit 3 means run again)")
+    opts = p.parse_args(argv)
+    if opts.pr <= 0 or opts.interval <= 0 or opts.timeout <= 0:
+        p.error("the PR number, --interval and --timeout must be positive")
+    return opts
+
+
+def main(argv):
+    workflow.clean_git_env()
+    opts = parse(argv)
+    try:
+        return Merger(opts, os.getcwd()).merge()
+    except StillWaiting as why:
+        workflow.warn(f"merge-pr: {why}")
+        return 3
+    except (Stop, RuntimeError, ValueError) as why:  # ValueError: gh_json, not JSON
+        workflow.warn(f"merge-pr: {why}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

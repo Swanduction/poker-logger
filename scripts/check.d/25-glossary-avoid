@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+# runs: ticket-branch
+# reads: docs
+"""Words GLOSSARY.md says to avoid (its `_Avoid_:` lines) appear in no tracked file,
+Markdown included. Exempt, because they must quote the words: every GLOSSARY.md,
+docs/research/ and the vendored skills (.agents/, .claude/skills/, the skill-patch
+folders, at any depth). Exempt too, because the project cannot edit them: every Starter-managed
+file (check_step.managed) and CLAUDE.md's managed block (between
+`<!-- starter:begin -->` and `<!-- starter:end -->`); the rest of CLAUDE.md is
+checked. A term matches in any case with its words joined by space, `-`, `_` or
+nothing, at word or identifier boundaries: "Foo bar" matches `FooBar`, `fooBar`,
+`foo-bar`, `FOO_BAR`, but not `food bars`. An entry may name external literals
+(an API field, a library identifier) it does not cover, in backquotes after
+"except": `_Avoid_: foo key (except `x-foo-key`, `FOO_KEY`)`. Text equal to a
+literal (case-sensitive) is skipped. Syntax: docs/agents/domain.md.
+
+Warn-only mode, for a project that would otherwise skip this step:
+`--declared-since <ref>`, or the setting "declared_since": "<ref>" in the owned
+.claude/checks/glossary-avoid.json (read through check_step.read_settings;
+default "", the full mode; the flag wins over the setting). A project that
+lists 25-glossary-avoid in skip_checks never runs the step, so the setting
+does nothing there: take the step out of skip_checks and set "declared_since"
+(say "origin/main"). The mode reads only the lines added since the merge-base
+of <ref> and HEAD, working tree included (check_step.added_lines), in tracked
+files outside the same exempt paths, and reports each declared name on them
+that matches an _Avoid_ entry (its except literals skipped, as above), as
+`file:line: name   <- avoid 'entry'`. Declared names:
+- Python (check_step.python_file: .py, or a first line `#!` naming python):
+  `def` and `class` names at any indentation (`def test_…`, pytest's test
+  titles, among them) and assignments at column 0 (`NAME = …`,
+  `NAME: type = …`, and the name after `else:`, `try:` or `finally:`).
+- TypeScript/JavaScript (.ts, .tsx, .mts, .cts, .js, .jsx, .mjs, .cjs), read as
+  code with comments, strings and template literals blanked (ts_scan): names
+  declared by `class`, `function`, `const`, `let`, `var`, `type`, `interface`
+  and `enum` first on a line after any indentation (and `export`, `default`,
+  `declare`, `abstract`, `async`), and test titles (ts_scan.titles_at: `it`,
+  `test`, `describe`, with `.each`, `.only` and the like).
+Every other file kind is not read. Limits: a Python line inside a
+triple-quoted string reads as code (`Usage: foo = 1` in a docstring is an
+assignment); tuple assignment (`a, b = …`), TypeScript destructuring
+(`const {a} = …`), class-body attributes and a one-line compound statement
+other than `else:`/`try:`/`finally:` (`if c: x = 1`) declare nothing here;
+ts_scan's own limits hold (a nested backtick, a quote in a regex literal); a
+file renamed out of an exempt path counts as all new.
+
+A hit never fails: the mode exits 0 with or without hits. When <ref> doesn't
+resolve, or shares no history with HEAD, it warns naming the ref and exits 0.
+In CI's shallow checkout (actions/checkout, depth 1) that is the usual case, so
+the mode is in effect where history is whole: locally and in the pre-commit
+hook.
+
+No GLOSSARY.md: pass. A GLOSSARY.md or manifest that isn't UTF-8, a manifest
+that isn't one JSON object, or a glossary-avoid.json that isn't one JSON object
+of known keys and types: exit 2."""
+import argparse
+import keyword
+import os
+import re
+import sys
+
+sys.dont_write_bytecode = True  # no __pycache__ beside scripts/lib/*.py
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib"))
+from check_step import (added_lines, managed, numbered_lines, python_file,  # noqa: E402
+                        read_settings, read_text, tracked)
+from ts_scan import code_only, titles_at  # noqa: E402
+
+DEFAULTS = {"declared_since": ""}
+
+# The vendored trees at any depth: in the Starter they sit under template/<layer>/.
+EXEMPT = [":(exclude,glob)**/GLOSSARY.md", ":(exclude)docs/research/",
+          ":(exclude,glob)**/.agents/**", ":(exclude,glob)**/.claude/skills/**",
+          ":(exclude,glob)**/.claude/skill-patches/**",
+          ":(exclude,glob)**/.claude/skill-patches.local/**"]
+
+CLAUDE_BEGIN, CLAUDE_END = "<!-- starter:begin -->", "<!-- starter:end -->"
+
+# Where an identifier may start or end: next to a non-alphanumeric, at a
+# lower-to-upper step (fooBar), or before the last capital of an acronym (HTTPFoo).
+START = r"(?:(?<![A-Za-z0-9])|(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z]))"
+END = r"(?:(?![A-Za-z0-9])|(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z]))"
+
+
+def entries(item):
+    """Split an _Avoid_ line on commas outside parentheses."""
+    depth, cur = 0, ""
+    for ch in item:
+        if ch == "," and depth == 0:
+            yield cur
+            cur = ""
+            continue
+        depth += {"(": 1, ")": -1}.get(ch, 0)
+        cur += ch
+    yield cur
+
+
+def avoided(text):
+    """[(term, [literal, ...]), ...] from the _Avoid_ lines."""
+    terms, seen = [], set()
+    for line in text.splitlines():
+        m = re.match(r"\s*_Avoid_\s*:\s*(.*)", line)
+        if not m:
+            continue
+        for entry in entries(m.group(1)):
+            exc = re.search(r"\(\s*except\b(.*)\)", entry)
+            literals = re.findall(r"`([^`]+)`", exc.group(1)) if exc else []
+            term = entry[:exc.start()] if exc else entry
+            term = term.strip().strip("`\"'*_").rstrip(".").strip()
+            if term and term.lower() not in seen:
+                seen.add(term.lower())
+                terms.append((term, literals))
+    return terms
+
+
+def pattern(term):
+    words = [re.escape(w) for w in re.split(r"[\s_-]+", term) if w]
+    return re.compile(START + "(?i:" + r"(?:[ \t]+|[-_])?".join(words) + ")" + END)
+
+
+# Declared names on one line, by file kind (see the docstring).
+PY_NAMES = [re.compile(r"\s*(?:async\s+)?(?:def|class)\s+([A-Za-z_]\w*)"),
+            re.compile(r"(?:(?:else|try|finally)[ \t]*:[ \t]*)?"
+                       r"([A-Za-z_]\w*)\s*(?::[^=]*)?=(?!=)")]
+TS_NAME = re.compile(r"\s*(?:(?:export|default|declare|abstract|async)\s+)*"
+                     r"(?:(?:(?:const\s+)?enum|class|const|let|var|type|interface)\s+"
+                     r"|function\b\s*\*?\s*)([A-Za-z_$][\w$]*)")
+TS_SUFFIXES = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
+
+
+def python_names(lines):
+    """(n, name) declared on each of lines, (n, text) of a Python file."""
+    for n, line in lines:
+        for rx in PY_NAMES:
+            m = rx.match(line)
+            if m and not keyword.iskeyword(m.group(1)):  # `if x: …` names nothing
+                yield n, m.group(1)
+
+
+def typescript_names(path, lines):
+    """(n, name) declared or titled on each of lines, (n, text) of a
+    TypeScript or JavaScript file: the file is read whole, since a comment or
+    template literal can open on a line before the one added."""
+    text = read_text(path, skip_undecodable=True) if os.path.isfile(path) else None
+    if text is None:
+        return []
+    added = {n for n, _ in lines}
+    code = dict(numbered_lines(code_only(text)))
+    found = [(n, title) for n, title in titles_at(text) if n in added]
+    for n in added:
+        m = TS_NAME.match(code.get(n, ""))
+        if m:
+            found.append((n, m.group(1)))
+    return sorted(found)
+
+
+def matches(line, terms):
+    """The terms whose pattern matches line once each except-literal is cut out."""
+    for term, rx, literals in terms:
+        text = line
+        for lit in literals:
+            text = text.replace(lit, "\x01")  # a boundary, not a separator
+        if rx.search(text):
+            yield term
+
+
+def owned_lines(path, text):
+    """(n, line) of text's lines the project owns, numbered as git numbers them:
+    in CLAUDE.md, those outside the managed block (the marker lines included in
+    the block)."""
+    inside = False
+    for n, line in numbered_lines(text):
+        if path == "CLAUDE.md" and line.strip() == CLAUDE_BEGIN:
+            inside = True
+        if not inside:
+            yield n, line
+        if path == "CLAUDE.md" and line.strip() == CLAUDE_END:
+            inside = False
+
+
+def declared_since(ref, terms):
+    """The warn-only mode: print each declared name added since ref that
+    matches a term; always 0."""
+    added = added_lines(".", ref, ".", *EXEMPT)
+    if added is None:
+        print(f"glossary avoid: {ref!r} doesn't resolve (or shares no history"
+              " with HEAD); no declared names checked", file=sys.stderr)
+        return 0
+    skip, hits = managed("."), []
+    for path, lines in added.items():
+        if path in skip:
+            continue
+        if python_file(path):
+            names = python_names(lines)
+        elif path.endswith(TS_SUFFIXES):
+            names = typescript_names(path, lines)
+        else:
+            continue
+        for n, name in names:
+            for term in matches(name, terms):
+                hits.append(f"{path}:{n}: {name}   <- avoid {term!r}")
+    if hits:
+        print(f"Names declared since {ref} that GLOSSARY.md says to avoid"
+              " (a warning; the glossary's term may fit better):", file=sys.stderr)
+        print("\n".join(hits), file=sys.stderr)
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description="GLOSSARY.md's _Avoid_ words.")
+    parser.add_argument("--declared-since", metavar="REF")
+    ref = parser.parse_args().declared_since
+    if ref is None:
+        ref = read_settings("glossary-avoid", DEFAULTS)["declared_since"]
+    if not os.path.exists("GLOSSARY.md"):
+        return 0
+    terms = [(t, pattern(t), lits) for t, lits in avoided(read_text("GLOSSARY.md"))]
+    if not terms:
+        return 0
+    if ref:
+        return declared_since(ref, terms)
+    hits, skip = [], managed(".")
+    for path in tracked(".", ".", *EXEMPT):
+        if path in skip:
+            continue
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+        except OSError:  # a symlink to a directory, a deleted file
+            continue
+        if b"\0" in data:
+            continue
+        for n, line in owned_lines(path, data.decode("utf-8", "replace")):
+            for term in matches(line, terms):
+                hits.append(f"{path}:{n}:{line.strip()}   <- avoid {term!r}")
+    if hits:
+        print("GLOSSARY.md says to avoid these words; use the glossary's term instead:",
+              file=sys.stderr)
+        print("\n".join(hits), file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

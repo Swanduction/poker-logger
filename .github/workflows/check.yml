@@ -1,0 +1,112 @@
+name: check
+
+# The one definition of green, run on GitHub: scripts/setup then scripts/check, as
+# every fresh worktree and the pre-commit hook do, on every OS the project ships to.
+#
+# `os` reads `ci_os` from .claude/starter.json with workflow.ci_os(), which says the
+# default; `checks` runs the check once per OS in it; `check` passes only when every
+# one of them passed. `check` is the required status check in .github/ruleset.json:
+# renaming it blocks every merge.
+#
+# workflow_dispatch lets squash-ticket's CI gate run on a ticket branch:
+#   gh workflow run check.yml --ref <branch>
+#
+# Read-only: no job gets a write scope, and no checkout keeps the token in .git/config.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: check-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  os:
+    name: os list
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      list: ${{ steps.read.outputs.list }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .claude/starter.json
+            .claude/hooks/workflow.py
+          sparse-checkout-cone-mode: false
+      # workflow.ci_os() is the rule's one home; -I: no root module shadows the stdlib
+      - id: read
+        run: |
+          python3 -I - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os, sys
+          sys.path.insert(0, os.path.join(".claude", "hooks"))
+          import workflow
+          try:
+              with open(workflow.STARTER_JSON, encoding="utf-8") as f:
+                  text = f.read()
+          except FileNotFoundError:
+              text = None
+          try:
+              oses = workflow.ci_os(text)
+          except ValueError as why:
+              sys.exit(str(why))
+          print("list=" + json.dumps(oses))
+          PY
+
+  checks:
+    name: check on ${{ matrix.os }}
+    needs: os
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(needs.os.outputs.list) }}
+    defaults:
+      run:
+        shell: bash # Git Bash on Windows: scripts/setup and scripts/check are sh
+    env:
+      PYTHONUTF8: '1' # read files as UTF-8 on Windows too, as on Linux and macOS
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.10'
+      # pnpm's version comes from package.json's `packageManager` field.
+      - if: hashFiles('package.json') != ''
+        uses: pnpm/action-setup@v6
+      - if: hashFiles('package.json') != ''
+        uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+      # Every project: 16-python-style runs its pinned ruff through uvx only, and
+      # 15-shellcheck falls back to uvx when shellcheck isn't on PATH.
+      # setup-uv publishes no major tags after v7, only exact versions: bump by hand.
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: scripts/setup
+      - run: scripts/check
+
+  check:
+    name: check
+    needs: [os, checks]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          OS_RESULT: ${{ needs.os.result }}
+          CHECKS_RESULT: ${{ needs.checks.result }}
+        run: |
+          echo "os list: $OS_RESULT; check on every OS: $CHECKS_RESULT"
+          test "$OS_RESULT" = success && test "$CHECKS_RESULT" = success

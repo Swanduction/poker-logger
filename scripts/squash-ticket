@@ -1,0 +1,831 @@
+#!/usr/bin/env python3
+"""Squash a finished ticket branch into its spec's integration branch.
+
+    scripts/squash-ticket [--local-green | --fixes-red-tip] <ticket#>
+    scripts/squash-ticket [--local-green | --fixes-red-tip] --review <spec#>
+    scripts/squash-ticket --ci-workflow
+
+The first form squashes <PREFIX>-<ticket#> into <PREFIX>-<spec#>, where the spec is the
+ticket's parent issue (PREFIX from .claude/starter.json). `--review` squashes the
+spec's review-fix branch <PREFIX>-<spec#>-review instead. Run it from the main checkout
+or any worktree. In order it:
+
+1. refuses, changing nothing, when the tracker lacks a label that
+   docs/agents/triage-labels.md names (create them with `scripts/apply-ruleset --yes`),
+   when the ticket has no parent (it is a spec, which
+   reaches main through its own PR and scripts/merge-pr), when `--review` is given a
+   ticket, or when the spec branch's PR has already merged;
+2. refuses when a worktree is dirty (for the squashed branch's worktree, which step 9
+   removes, ignored files other than build output count too; build output is what
+   workflow.regenerable() names, including the project's .claude/regenerable), when
+   .claude/worktrees/<PREFIX>-<spec#> is on another branch, or when the branch to
+   squash doesn't exist locally;
+3. fetches the spec branch from origin and, before reading the branch's tip, refuses
+   when the newest run of the project's CI workflow (workflow.ci_workflow(), which
+   `--ci-workflow` prints) on the spec branch's tip (workflow.runs_on_tip(), which
+   needs gh 2.40.0 or later for `gh run list --commit`) failed: completed with any
+   conclusion but success, skipped or neutral. It names the run, to fix the tip first.
+   A run in progress, or none, does not refuse. --fixes-red-tip, for the squash that
+   is that fix, skips only this refusal: the rest of this step and step 5's check still
+   gate it, and step 7's comment says it landed over a red tip, naming the run.
+   Then it refuses when the branch removed or changed an existing test: a leaf test
+   in a test file at its merge base with the spec branch's tip (pytest_scan.leaves()
+   and ts_scan.leaves() in scripts/lib say what a leaf is and how its body is
+   compared), unless the ticket's body lists it under `## Tests this ticket changes`,
+   one `<file>: <full title>` per line, a moved test adding ` → <new file>: <new
+   title>` (listed_tests() reads it). With --review the list is read from the spec's
+   fix list: its newest comment whose first line starts with `## Fix list`
+   (is_fix_list()); no other comment counts, whoever posts it. The refusal names
+   each test, in a line that can be pasted under the heading as it is (a title
+   holding a line break shows it as `\\n`). A test added never
+   refuses, even in an existing file, class or describe, or under a title the file
+   already has (test_changes() matches bodies per title).
+   Then CI on the branch's own tip is not required, since step 5's check on the
+   squashed result is the gate, unless the branch's diff (from its merge base with the
+   spec branch's tip to its tip) touches a path only CI runs or reads (CI_PATHS:
+   .github/workflows/, .github/actions/, scripts/check.d/ci/), or changes `ci_os`, or
+   the squash's `ci_os` names a runner other than `ubuntu-…` (or is malformed) and
+   some changed path is not a doc (workflow.is_doc(), the rule scripts/check's
+   docs-only run uses). `ci_os` is read by workflow.ci_os(), the rule CI's `os` job
+   runs, from .claude/starter.json as each commit holds it (never the main
+   checkout's copy); a missing file is malformed, as that job can't open it. A
+   starter.json change that leaves `ci_os` alone needs no CI. The squash's `ci_os` is
+   the branch's when its diff changes it, else the spec tip's. When CI is required
+   and the squash's `ci_os` isn't the one at the branch's tip (the spec tip moved it,
+   or both changed it), CI on the tip wouldn't run the squash's runners, so it
+   refuses: merge the spec branch in (the merge rule), then run CI. Otherwise it
+   refuses unless the newest run of the CI workflow on the branch's exact tip passed.
+   A push alone may not start it on a ticket branch, so `scripts/ci-run` pushes,
+   starts one with `gh workflow run <workflow> --ref <branch>` (it needs a
+   workflow_dispatch trigger) and waits for it.
+   With --local-green (GitHub Actions unavailable), it reads no CI: it instead runs
+   scripts/setup and scripts/check on the branch's tip in a throwaway worktree and
+   posts commit status `check` = success on it; the check's output is also copied to
+   the check log squash-<PREFIX>-<spec#>-<ticket#>-local-green.log (step 5);
+4. brings the spec branch's worktree up to date with origin (creating it if needed)
+   and squashes the branch in as one commit, `<ticket title> (#n)` or
+   `Review fixes for spec #n`, keeping the branch's Co-Authored-By trailers;
+5. sets that worktree up (workflow.set_up(): scripts/setup, so dependencies the
+   ticket added are installed) and runs its scripts/check on the result. The check's
+   stdout and stderr stream to this command's stdout and are copied as they come to
+   the check log squash-<PREFIX>-<spec#>-<ticket#>-check.log (`review` for the
+   ticket# with --review) in the system temp directory (tempfile.gettempdir(), so
+   TMPDIR moves it), overwritten by the next run of the same squash. When the check
+   fails, the log's last 40 lines go to stderr and the failure names the log, so the
+   evidence survives however this command's output is piped;
+6. pushes the spec branch;
+7. comments the squash commit's SHA on the ticket and closes it (`--review`: comments
+   on the spec, which its PR closes), saying when it landed over a red spec tip; if
+   either fails it stops, exit 1, keeping the branch everywhere and printing every
+   write still to run by hand, quoted to run as pasted (one that timed out may have
+   been made: look before running it);
+8. deletes the squashed branch from origin (it is now finished);
+9. removes the squashed branch's worktree and local branch (unless you are inside it:
+   then it prints the commands).
+
+Every gh call is bounded by workflow.gh_timeout() (STARTER_GH_TIMEOUT replaces each
+bound); a gh call that times out is a failure of its step, and a comment or close that
+times out is named as maybe made, to look at before running it by hand.
+
+Steps 8 and 9 are best-effort: a failure is a warning, exit status stays 0. A conflict,
+a failed commit, a failed setup, a red check or a failed push resets the spec branch to
+where it was, so the fix goes on the ticket branch and the command is simply run again
+(after `scripts/ci-run` on the fixed tip, when step 3 required CI on it). Exit status:
+0 done; 1 refused or failed: a step 1 or 2 refusal, a failed run on the spec branch's
+tip, an unlisted change to an existing test, a CI read that failed or timed out, a
+ticket's tip that step 3 requires CI on without a passing run or whose `ci_os` isn't
+the squash's, a red --local-green check, or a failure from step 4 on; 2 usage
+(--fixes-red-tip with --local-green, which reads no CI, included) or a bad
+STARTER_GH_TIMEOUT.
+
+`--ci-workflow` prints the workflow step 3 waits on and exits 0, calling no gh and
+changing nothing; it exits 1 when .claude/starter.json can't be read or its
+`ci_workflow` isn't a non-empty string.
+"""
+
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import NamedTuple, Optional
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / ".claude" / "hooks"))
+import workflow  # noqa: E402
+from workflow import say, warn  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "lib"))
+import scanners  # noqa: E402
+
+USAGE = ("usage: scripts/squash-ticket [--local-green | --fixes-red-tip] <ticket#>\n"
+         "       scripts/squash-ticket [--local-green | --fixes-red-tip] --review <spec#>\n"
+         "       scripts/squash-ticket --ci-workflow")
+
+
+class Refused(Exception):
+    """Why the squash stopped; printed to stderr, exit 1."""
+
+
+def run(args, cwd, check=True):
+    out = subprocess.run(args, cwd=cwd, capture_output=True, text=True, errors="replace")
+    if check and out.returncode != 0:
+        raise Refused(f"`{' '.join(args)}` failed: {out.stderr.strip() or out.stdout.strip()}")
+    return out
+
+
+def git(cwd, *args, check=True):
+    return run(["git", *args], cwd, check).stdout.strip()
+
+
+PRINT_CI_WORKFLOW = "--ci-workflow"
+
+
+def parse(argv):
+    """(local_green, fixes_red_tip, review, number) from the arguments,
+    PRINT_CI_WORKFLOW for `--ci-workflow` alone, or None. --fixes-red-tip with
+    --local-green is None: that squash reads no CI, so there is no red tip to pass."""
+    argv = list(argv)
+    if argv == [PRINT_CI_WORKFLOW]:
+        return PRINT_CI_WORKFLOW
+    flags = {}
+    for flag in ("--local-green", "--fixes-red-tip"):
+        flags[flag] = flag in argv
+        if flags[flag]:
+            argv.remove(flag)
+    if flags["--local-green"] and flags["--fixes-red-tip"]:
+        return None
+    review = argv[:1] == ["--review"]
+    rest = argv[1:] if review else argv
+    if len(rest) != 1 or not (rest[0].isascii() and rest[0].isdigit()) or int(rest[0]) == 0:
+        return None
+    return flags["--local-green"], flags["--fixes-red-tip"], review, int(rest[0])
+
+
+def worktrees(main):
+    """{path: branch or None (detached)} for every worktree of the repo."""
+    found, path = {}, None
+    for line in git(main, "worktree", "list", "--porcelain").splitlines():
+        if line.startswith("worktree "):
+            path = Path(line.split(" ", 1)[1])
+            found[path] = None
+        elif line.startswith("branch refs/heads/"):
+            found[path] = line[len("branch refs/heads/"):]
+    return found
+
+
+def require_clean(wt, ignored=False):
+    if ignored:
+        dirty = workflow.changes(str(wt), untracked_all=True)
+    else:
+        dirty = workflow.status(str(wt), "--untracked-files=all")
+    if dirty:
+        files = ", ".join(entry[3:] for entry in dirty)
+        fix = ""
+        if any(entry.startswith("!! ") for entry in dirty):
+            fix = ("; if an ignored one is build output, list its directory name in "
+                   ".claude/regenerable (one name per line, gitignored too), commit that "
+                   "on the spec branch or main and merge it into this branch: then this "
+                   "worktree and every later one cut after it pass")
+        raise Refused(f"{wt} has uncommitted changes ({files}); commit or remove them "
+                      f"first{fix}")
+
+
+class Target(NamedTuple):
+    source: str
+    spec: int
+    ticket: Optional[int]
+    subject: str
+    body: str  # the ticket's body; "" for --review, whose listing is in a comment
+
+
+def target(main, prefix, review, n):
+    issue = workflow.gh_json(main, "issue", "view", str(n), "--json",
+                             "number,title,parent,body",
+                             timeout=workflow.gh_timeout(workflow.GH_READ))
+    parent = issue.get("parent")
+    if review:
+        if parent:
+            raise Refused(f"#{n} has parent #{parent['number']}, so it is a ticket, not a "
+                          f"spec: --review takes the spec's number")
+        return Target(f"{prefix}-{n}-review", n, None, f"Review fixes for spec #{n}", "")
+    if not parent:
+        raise Refused(f"#{n} has no parent spec, so it isn't a ticket: a spec reaches main "
+                      f"through its own PR and scripts/merge-pr")
+    return Target(f"{prefix}-{n}", parent["number"], n, f"{issue['title']} (#{n})",
+                  issue.get("body") or "")
+
+
+def require_labels(main):
+    """Refuse while the tracker lacks a label of docs/agents/triage-labels.md, so a bug an
+    agent files with --label needs-triage is not filed without it."""
+    wanted = workflow.triage_labels(str(main))
+    if not wanted:
+        return
+    listed = workflow.gh_json(main, "label", "list", "--json", "name", "--limit", "1000",
+                              timeout=workflow.gh_timeout(workflow.GH_READ))
+    have = {label["name"] for label in listed}
+    missing = [name for name, _ in wanted if name not in have]
+    if missing:
+        raise Refused(f"the tracker lacks label(s) {', '.join(missing)} that "
+                      f"{workflow.TRIAGE_LABELS} names; create them with "
+                      f"`scripts/apply-ruleset --yes`, then re-run")
+
+
+def require_spec_open(main, spec_branch):
+    merged = workflow.gh_json(main, "pr", "list", "--head", spec_branch, "--state", "merged",
+                              "--json", "number,url",
+                              timeout=workflow.gh_timeout(workflow.GH_READ))
+    if merged:
+        raise Refused(f"{spec_branch}'s PR #{merged[0]['number']} has merged, so a commit on "
+                      f"it would never reach main: open a new issue and branch instead")
+
+
+TESTS_HEADING = "## Tests this ticket changes"
+FIX_LIST = "## Fix list"
+_HEADING = re.compile(r"^#{1,2}[ \t]")
+# an arrow with whitespace around it; the whitespace after it is left unread, so
+# it can also be the whitespace before a second arrow (`x -> → y`)
+_MOVED = re.compile(r"[ \t]+(?:\u2192|->)(?=[ \t])")
+# what follows a move's arrow: `<path>: <title>`, the title perhaps empty
+_NEW_PLACE = re.compile(r"[ \t]+\S+:(?: |$)")
+_OCCURRENCE = re.compile(r"[ \t]+\(occurrence (\d+)\)$")
+_BULLET = re.compile(r"^[-*][ \t]+")
+
+
+def is_tests_heading(line):
+    """Whether line is TESTS_HEADING, whatever whitespace (a \\r included) is
+    around it: the one rule for the ticket's body and the spec's fix list."""
+    return line.strip() == TESTS_HEADING
+
+
+def is_fix_list(body):
+    """Whether a spec comment is its fix list: its first line starts with FIX_LIST."""
+    return body.split("\n", 1)[0].strip().startswith(FIX_LIST)
+
+
+def old_sides(entry):
+    """Every reading of entry's old side, the whole entry first: a move is
+    ` \u2192 <new path>: <new title>` (or `->`), and an arrow may start one when what
+    follows it is `<path>: ` or a `<path>:` that ends the line (an empty title), the
+    path any word with no whitespace (a path with a space is never a move's). Each
+    such arrow gives one more reading, the entry up to it. A title may itself hold
+    an arrow (`maps a -> b`, `draft -> published: notifies`), so the line can't say
+    which reading is meant, and every one is kept: a line may list more than one
+    test, such as `draft` as well as `draft -> published: notifies`."""
+    readings = [entry]
+    for arrow in _MOVED.finditer(entry):
+        if _NEW_PLACE.match(entry, arrow.end()):
+            readings.append(entry[:arrow.start()])
+    return readings
+
+
+def listed_tests(text):
+    """{(file, title): None for every occurrence, or the set of occurrences listed}
+    from the lines under TESTS_HEADING (is_tests_heading()) in text, up to the next
+    `#` or `##` heading: `<file>: <title>`, optionally ` (occurrence <n>)`, and for
+    a moved test ` \u2192 <new path>: <new title>` (or `->`), which names only where it
+    went. Each reading old_sides() gives is listed, so one line may list more than
+    one test. File and title are split at the first `: ` (or a `:` ending the
+    reading: an empty title), and each is stripped of whitespace at its ends, as a
+    pasted line may lose it; listed() matches a test's title stripped too. A leading
+    `- ` or `* ` is dropped, and so is a pair of backticks around the whole entry; a
+    reading with neither is skipped. So each line the refusal prints, pasted as it
+    is, lists its test, and so does each move line."""
+    found, inside = {}, False
+    for line in text.split("\n"):
+        line = line.strip()
+        if _HEADING.match(line):
+            inside = is_tests_heading(line)
+            continue
+        if not inside:
+            continue
+        entry = _BULLET.sub("", line)
+        if len(entry) > 1 and entry[0] == entry[-1] == "`":
+            entry = entry[1:-1]
+        for reading in old_sides(entry):
+            if ": " in reading:
+                path, title = reading.split(": ", 1)
+            elif reading.endswith(":"):
+                path, title = reading[:-1], ""
+            else:
+                continue
+            title = title.rstrip()
+            occurrence = _OCCURRENCE.search(title)
+            key = (path.strip(), _OCCURRENCE.sub("", title).strip())
+            if occurrence and found.get(key, set()) is not None:
+                found.setdefault(key, set()).add(int(occurrence.group(1)))
+            elif not occurrence:
+                found[key] = None
+    return found
+
+
+def file_at(main, commit, path):
+    """path's text at commit, or None when commit has no such file."""
+    spec = f"{commit}:{path}"
+    if run(["git", "cat-file", "-e", spec], main, check=False).returncode != 0:
+        return None
+    return run(["git", "cat-file", "blob", spec], main).stdout
+
+
+def by_title(found):
+    """{title: [body, ...]} for leaves() output, each title's bodies in source order,
+    so a repeated title is never collapsed."""
+    out = {}
+    for title, body in found:
+        out.setdefault(title, []).append(body)
+    return out
+
+
+class TestChange(NamedTuple):
+    kind: str  # "Changed" or "Removed"
+    path: str
+    title: str
+    occurrence: int  # which of the title's leaves at the merge base, from 1
+    repeated: bool  # the title is on more than one leaf of path at the merge base
+
+    def shown_title(self):
+        """The title as a refusal line prints it: a line break as `\\n` or `\\r`, so
+        the line pastes back as one line."""
+        return self.title.replace("\r", "\\r").replace("\n", "\\n")
+
+    def line(self):
+        return f"{self.path}: {self.shown_title()}" + (
+            f" (occurrence {self.occurrence})" if self.repeated else "")
+
+    def listed(self, listing):
+        """Whether listing (listed_tests()' answer) names this change: its title as
+        written or as line() shows it, each stripped of whitespace at its ends."""
+        for title in dict.fromkeys((self.title.strip(), self.shown_title().strip())):
+            occurrences = listing.get((self.path, title), set())
+            if occurrences is None or self.occurrence in occurrences:
+                return True
+        return False
+
+
+def test_changes(main, fork, tip, paths):
+    """Each leaf test in a test file at fork that tip removed or whose body it
+    changed, a leaf being what pytest_scan.leaves() and ts_scan.leaves() return. Leaves
+    are compared per file and full title: each of fork's bodies is matched with an
+    equal body at tip, each tip body used once, so a leaf moved within its file or a
+    new leaf with a title the file already has changes nothing. A fork body left
+    unmatched is named by its occurrence at fork: Removed when tip has fewer leaves
+    of that title, else Changed. Only paths, the files the diff from fork to tip
+    touches, are read."""
+    changes = []
+    for path in paths:
+        scanner = scanners.scanner_for(path)
+        before = file_at(main, fork, path) if scanner else None
+        if before is None:
+            continue
+        after = file_at(main, tip, path)
+        sides = []
+        for commit, text in ((fork, before), (tip, after or "")):
+            try:
+                sides.append(by_title(scanner.leaves(text)))
+            except ValueError as why:
+                raise Refused(f"can't read the tests in {path} at {commit[:12]}: {why}") \
+                    from why
+        old, new = sides
+        for title, bodies in old.items():
+            unused = list(new.get(title, []))
+            kind = "Removed" if len(unused) < len(bodies) else "Changed"
+            for n, body in enumerate(bodies, 1):
+                if body in unused:
+                    unused.remove(body)
+                else:
+                    changes.append(TestChange(kind, path, title, n, len(bodies) > 1))
+    return changes
+
+
+def require_listed(main, target, spec_branch, fork, tip, paths):
+    """Refuse when target's branch removed or changed a test that was at fork (its
+    merge base with the spec branch) and that target's listing doesn't name: the
+    ticket's body, or with --review the spec's fix list (is_fix_list()). paths: what
+    the branch's diff changes. The listing is read only when a test changed."""
+    changes = test_changes(main, fork, tip, paths)
+    if not changes:
+        return
+    if target.ticket:
+        listing, where = target.body, f"#{target.ticket}'s body"
+    else:
+        comments = workflow.issue_comments(main, target.spec,
+                                           workflow.gh_timeout(workflow.GH_READ))
+        lists = [c.get("body") or "" for c in comments if is_fix_list(c.get("body") or "")]
+        listing = lists[-1] if lists else ""
+        where = (f"the fix list (the newest comment on #{target.spec} whose first line "
+                 f"starts with `{FIX_LIST}`)")
+    listed = listed_tests(listing)
+    unlisted = [c for c in changes if not c.listed(listed)]
+    if not unlisted:
+        say(f"{target.source} changes {len(changes)} listed test(s)")
+        return
+    groups = "".join(f"\n{kind}:" + "".join(f"\n{c.line()}" for c in unlisted
+                                            if c.kind == kind)
+                     for kind in ("Changed", "Removed")
+                     if any(c.kind == kind for c in unlisted))
+    raise Refused(f"{target.source} changes or removes tests that were on its merge base "
+                  f"with {spec_branch}, and {where} doesn't list them "
+                  f"under `{TESTS_HEADING}`:{groups}\nAdd each line above under that "
+                  f"heading in {where} (a moved test adds ` \u2192 <new file>: <new "
+                  f"title>`), or undo the change on {target.source}; then re-run")
+
+
+class Write(NamedTuple):
+    """A gh write after the push: the issue it writes to and gh's arguments."""
+    issue: int
+    args: tuple
+
+
+def pending(why, writes):
+    """What a failure of writes[0] leaves to run by hand: every write in writes,
+    quoted to run as pasted. One that timed out (why a GhTimeout) may have been
+    made, so it is to be looked at first and run only if it wasn't."""
+    commands = [f"`{shlex.join(['gh', *write.args])}`" for write in writes]
+    if isinstance(why, workflow.GhTimeout):
+        first = (f", so it may have been made: look at #{writes[0].issue}, and run "
+                 f"{commands[0]} only if it wasn't")
+    else:
+        first = f"; run {commands[0]} by hand"
+    return first + "".join(f"; then {command}" for command in commands[1:])
+
+
+def rename_hint(workflow_ci):
+    """workflow_ci: workflow.ci_workflow()'s answer. When the project configured it
+    (`"ci": "own"` or `ci_workflow`), a refusal names the `ci_workflow` key as the fix
+    for a wrong name."""
+    if not workflow_ci.configured:
+        return ""
+    return (f"; if the project's workflow isn't {workflow_ci.name}, set `ci_workflow` in "
+            f".claude/starter.json to its file name")
+
+
+def ci_runs(main, branch, tip, workflow_ci):
+    """workflow.runs_on_tip() for the CI workflow, a failed read refused."""
+    try:
+        return workflow.runs_on_tip(main, branch, tip, workflow_ci.name,
+                                    timeout=workflow.gh_timeout(workflow.GH_READ))
+    except RuntimeError as why:
+        raise Refused(f"{why}{rename_hint(workflow_ci)}") from why
+
+
+# the conclusions of a finished run that don't make it a failure
+NOT_FAILED = ("success", "skipped", "neutral")
+
+
+def require_tip_not_red(main, spec_branch, spec_tip, workflow_ci, fixes_red_tip):
+    """Refuse when the newest CI run on the spec branch's tip failed, unless
+    fixes_red_tip: then return where that run is, for the squash comment to name. A run
+    in progress, or none, passes; "" when the tip isn't red."""
+    on_tip = ci_runs(main, spec_branch, spec_tip, workflow_ci)
+    if not on_tip:
+        return ""
+    newest = on_tip[0]
+    if newest.get("status") != "completed" or newest.get("conclusion") in NOT_FAILED:
+        return ""
+    where = newest.get("url") or f"run {newest.get('databaseId')}"
+    if not fixes_red_tip:
+        raise Refused(f"CI on {spec_branch}'s tip {spec_tip[:12]} ended "
+                      f"{newest.get('conclusion')!r} ({where}): fix the tip first, then "
+                      f"re-run; a squash that is that fix takes --fixes-red-tip")
+    say(f"CI on {spec_branch}'s tip ended {newest.get('conclusion')!r} ({where}); "
+        f"--fixes-red-tip: the check on the squash is the gate")
+    return where
+
+
+# paths only CI runs or reads: what a change there does is seen only in a CI run
+CI_PATHS = (".github/workflows/", ".github/actions/", "scripts/check.d/ci/")
+LINUX_RUNNER = "ubuntu-"
+MALFORMED = object()  # a ci_os CI's `os` job would reject
+
+
+def ci_os_at(main, commit):
+    """ci_os as .claude/starter.json at commit holds it (workflow.ci_os(), the rule
+    check.yml's `os` job runs), MALFORMED for what that job would reject, a missing
+    file included."""
+    try:
+        return workflow.ci_os(file_at(main, commit, workflow.STARTER_JSON))
+    except ValueError:
+        return MALFORMED
+
+
+def shown(oses):
+    return "malformed" if oses is MALFORMED else repr(oses)
+
+
+def ci_needed(main, source, spec_branch, commits, paths):
+    """Why CI must pass on the branch's tip, or "" when step 5's check on the squash is
+    the gate. commits: the branch's merge base with the spec branch's tip, its tip, and
+    the spec branch's tip; paths: what the branch's diff changes. Raise Refused when CI
+    on the tip wouldn't run the runners CI on the squash would."""
+    base, mine, theirs = (ci_os_at(main, commit) for commit in commits)
+    # the squash's ci_os: the branch's when it changed it, else the spec tip's; when
+    # both changed it, None (the merge decides)
+    squashed = theirs if mine == base else mine if theirs in (base, mine) else None
+    why = next((f"it changes {path}, which only CI runs or reads" for path in paths
+                if path.startswith(CI_PATHS)), "")
+    if not why and mine != base:
+        why = f"it changes ci_os in {workflow.STARTER_JSON}"
+    if not why and not (squashed is not MALFORMED
+                        and all(o.startswith(LINUX_RUNNER) for o in squashed)):
+        code = next((path for path in paths if not workflow.is_doc(path)), None)
+        if code:
+            why = (f"ci_os in {workflow.STARTER_JSON} is {shown(squashed)} and it "
+                   f"changes {code}")
+    if why and squashed != mine:
+        raise Refused(f"CI must pass on {source}'s tip ({why}), but ci_os there is "
+                      f"{shown(mine)} and on {spec_branch}'s tip {shown(theirs)}, so CI on "
+                      f"the tip wouldn't run the squash's runners: merge {spec_branch} into "
+                      f"{source} (the merge rule), then run `scripts/ci-run` in its "
+                      f"worktree, and re-run once it passes")
+    return why
+
+
+def require_green(main, branch, tip, workflow_ci):
+    ci = workflow_ci.name
+    rename = rename_hint(workflow_ci)
+    on_tip = ci_runs(main, branch, tip, workflow_ci)
+    if not on_tip:
+        raise Refused(f"no CI run on {branch}'s tip {tip[:12]}: run `scripts/ci-run` in "
+                      f"{branch}'s worktree (it pushes, runs `gh workflow run {ci} --ref "
+                      f"{branch}` and waits for it), then re-run once it passes (or use "
+                      f"--local-green if Actions is unavailable){rename}")
+    newest = on_tip[0]
+    where = newest.get("url") or f"run {newest.get('databaseId')}"
+    if newest.get("status") != "completed":
+        raise Refused(f"CI on {branch}'s tip is still running ({where}): wait for it, then "
+                      f"re-run")
+    if newest.get("conclusion") != "success":
+        raise Refused(f"CI on {branch}'s tip ended {newest.get('conclusion')!r} ({where}): "
+                      f"fix it on {branch}, push, and re-run once it is green")
+    say(f"CI passed on {branch}'s tip: {where}")
+
+
+TAIL = 40
+TAIL_BYTES = 64 * 1024
+# the check logs' kinds: the check on the squashed spec tip, and --local-green's
+CHECK_LOG, LOCAL_GREEN_LOG = "check", "local-green"
+
+
+def check_log(spec_branch, ticket, kind):
+    """Where the check's output is kept: kind is CHECK_LOG or LOCAL_GREEN_LOG."""
+    return Path(tempfile.gettempdir()) / f"squash-{spec_branch}-{ticket or 'review'}-{kind}.log"
+
+
+def clear_log(log, fail):
+    """Remove log left by an earlier run, so it is never this run's evidence; a file
+    that can't be removed (another user's, in a shared temp dir) is fail's refusal."""
+    try:
+        log.unlink(missing_ok=True)
+    except OSError as error:
+        raise fail(f"can't remove the old check log {log} ({error}): remove it, or set "
+                   f"TMPDIR to another folder, and re-run")
+
+
+def evidence(log):
+    """Print the log's last TAIL lines to stderr, read from the end of the file itself
+    and split on \\n only (a bare \\r is a progress frame, not a line); return the
+    failure's suffix naming the log."""
+    try:
+        with open(log, "rb") as f:
+            size = f.seek(0, os.SEEK_END)
+            f.seek(max(0, size - TAIL_BYTES))
+            data = f.read()
+    except OSError as error:
+        warn(f"(can't read {log}: {error})")
+    else:
+        lines = data.decode("utf-8", errors="replace").split("\n")
+        if size > TAIL_BYTES:
+            lines = lines[1:]  # it starts mid-line
+        if lines and lines[-1] == "":
+            lines.pop()
+        if lines:
+            warn("\n".join(lines[-TAIL:]))
+    return f"; full output: {log}"
+
+
+def require_local_green(main, branch, tip, log):
+    clear_log(log, Refused)
+    try:
+        passed = workflow.check_locally(str(main), tip, say, log=str(log))
+    except workflow.LogFailed as why:
+        raise Refused(f"{why}; scripts/check was stopped on {branch}'s tip "
+                      f"{tip[:12]}") from why
+    except OSError as error:  # tee() opens no log for a check that never started
+        raise Refused(f"scripts/check could not start on {branch}'s tip {tip[:12]}: "
+                      f"{error}") from error
+    if not passed:
+        # tee() creates the log only for a check that ran: setup failing or no
+        # scripts/check at the tip leave none to name
+        full = evidence(log) if log.exists() else ""
+        raise Refused(f"scripts/check failed locally on {branch}'s tip {tip[:12]}: fix it "
+                      f"on {branch} and re-run{full}")
+    why = workflow.post_check_status(str(main), tip, "scripts/check passed locally "
+                                                     "(squash-ticket --local-green)")
+    if why:
+        raise Refused(f"posting status check on {tip[:12]} failed: {why}")
+    say(f"scripts/check passed locally on {branch}'s tip {tip[:12]}; posted status check")
+
+
+def co_authors(wt, spec_branch, source):
+    lines = git(wt, "log", "--format=%(trailers:key=Co-Authored-By)",
+                f"{spec_branch}..{source}").splitlines()
+    seen = []
+    for line in (raw.strip() for raw in lines):
+        if line and line not in seen:
+            seen.append(line)
+    return seen
+
+
+def squash(local_green, fixes_red_tip, review, n):
+    here = Path.cwd()
+    main = Path(workflow.main_checkout(str(here)))
+    settings = workflow.read_config(str(here))
+    prefix = settings.get("prefix")
+    if not prefix:
+        raise Refused(".claude/starter.json names no ticket prefix")
+    ci = None if local_green else workflow.ci_workflow(settings)
+    require_labels(main)
+    aim = target(main, prefix, review, n)
+    spec_branch = f"{prefix}-{aim.spec}"
+    require_spec_open(main, spec_branch)
+
+    trees = worktrees(main)
+    spec_wt = main / ".claude" / "worktrees" / spec_branch
+    if spec_wt in trees:
+        if trees[spec_wt] != spec_branch:
+            raise Refused(f"{spec_wt} is on {trees[spec_wt] or 'a detached HEAD'}, not "
+                          f"{spec_branch}")
+        require_clean(spec_wt)
+    elif spec_branch in trees.values():
+        elsewhere = next(p for p, b in trees.items() if b == spec_branch)
+        raise Refused(f"{spec_branch} is checked out at {elsewhere}, not {spec_wt}")
+    git(main, "fetch", "--quiet", "origin", spec_branch)
+    remote = f"refs/remotes/origin/{spec_branch}"
+    spec_tip = git(main, "rev-parse", remote)
+    red_tip = ""
+    if not local_green:
+        red_tip = require_tip_not_red(main, spec_branch, spec_tip, ci, fixes_red_tip)
+
+    if git(main, "rev-parse", "--verify", "--quiet", f"refs/heads/{aim.source}",
+           check=False) == "":
+        raise Refused(f"there is no local branch {aim.source} to squash")
+    source_wt = next((p for p, b in trees.items() if b == aim.source), None)
+    if source_wt:
+        require_clean(source_wt, ignored=True)
+    tip = git(main, "rev-parse", aim.source)
+    fork = git(main, "merge-base", remote, tip)
+    changed = workflow.git_paths(main, "diff", "--name-only", "--no-renames", fork, tip)
+    require_listed(main, aim, spec_branch, fork, tip, changed)
+    ci_required = False
+    if local_green:
+        require_local_green(main, aim.source, tip,
+                            check_log(spec_branch, aim.ticket, LOCAL_GREEN_LOG))
+    else:
+        why = ci_needed(main, aim.source, spec_branch, (fork, tip, spec_tip), changed)
+        if why:
+            say(f"CI must pass on {aim.source}'s tip: {why}")
+            require_green(main, aim.source, tip, ci)
+            ci_required = True
+        else:
+            say(f"CI on {aim.source}'s tip isn't required (no path only CI runs or reads "
+                f"changed, ci_os didn't change, and the squash's ci_os needs no other OS "
+                f"for it): the check on the squash is the gate")
+    local = git(main, "rev-parse", "--verify", "--quiet", f"refs/heads/{spec_branch}",
+                check=False) != ""
+    if local and run(["git", "merge-base", "--is-ancestor", spec_branch, remote], main,
+                     check=False).returncode != 0:
+        raise Refused(f"{spec_branch} has commits that aren't on origin; push or drop them "
+                      f"first")
+
+    # Every refusal is above this line; from here on the repo changes.
+    if not local:
+        git(main, "worktree", "add", "--quiet", "--track", "-b", spec_branch, str(spec_wt),
+            remote)
+        say(f"created {spec_branch} from origin at {spec_wt}")
+    elif spec_wt not in trees:
+        git(main, "worktree", "add", "--quiet", str(spec_wt), spec_branch)
+        say(f"created {spec_wt}")
+    git(spec_wt, "merge", "--quiet", "--ff-only", remote)
+    base = git(spec_wt, "rev-parse", "HEAD")
+    message = "\n\n".join([aim.subject,
+                           "\n".join(co_authors(spec_wt, spec_branch, aim.source))])
+
+    def undo(why):
+        git(spec_wt, "reset", "--quiet", "--hard", base)
+        ci_run = (", run `scripts/ci-run` in its worktree (step 3 requires CI on its tip)"
+                  if ci_required else "")
+        return Refused(f"{why}; {spec_branch} is reset to {base[:12]} and nothing was "
+                       f"pushed. Fix it on {aim.source}{ci_run} and re-run")
+
+    merged = run(["git", "merge", "--squash", aim.source], spec_wt, check=False)
+    if merged.returncode != 0:
+        try:
+            conflicts = workflow.git_paths(spec_wt, "diff", "--name-only", "--diff-filter=U")
+        except RuntimeError:
+            conflicts = []  # merged.stderr says where instead
+        raise undo(f"squashing {aim.source} into {spec_branch} conflicts in "
+                   f"{', '.join(conflicts) or merged.stderr.strip()}; merge {spec_branch} "
+                   f"into {aim.source} and resolve it there")
+    if run(["git", "diff", "--cached", "--quiet"], spec_wt, check=False).returncode == 0:
+        raise undo(f"{spec_branch} already holds all of {aim.source}'s changes")
+    # --no-verify: the pre-commit hook runs scripts/check, which runs next anyway.
+    committed = run(["git", "commit", "--quiet", "--no-verify", "-m", message.strip()],
+                    spec_wt, check=False)
+    if committed.returncode != 0:
+        raise undo(f"committing the squash failed: "
+                   f"{committed.stderr.strip() or committed.stdout.strip()}")
+    sha = git(spec_wt, "rev-parse", "HEAD")
+    say(f"committed {aim.subject!r} on {spec_branch} as {sha}")
+
+    if not workflow.set_up(str(spec_wt), say, piped=True):
+        raise undo("scripts/setup failed on the squash")
+    say(f"running scripts/check in {spec_wt}")
+    log = check_log(spec_branch, aim.ticket, CHECK_LOG)
+    clear_log(log, undo)
+    try:
+        checked = workflow.tee(workflow.script(spec_wt / "scripts" / "check"), spec_wt,
+                               log)
+    except workflow.LogFailed as why:
+        raise undo(f"{why}, so scripts/check was stopped") from why
+    except OSError as error:
+        raise undo(f"scripts/check could not start on the squash: {error}") from error
+    if checked != 0:
+        raise undo(f"scripts/check failed on the squash ({checked}){evidence(log)}")
+    pushed = run(["git", "push", "--quiet", "origin", spec_branch], spec_wt, check=False)
+    if pushed.returncode != 0:
+        raise undo(f"pushing {spec_branch} failed: {pushed.stderr.strip()}")
+    say(f"pushed {spec_branch}")
+
+    issue = aim.ticket or aim.spec
+    body = (f"Squashed into {spec_branch} as {sha}." if aim.ticket
+            else f"Review fixes squashed into {spec_branch} as {sha}.")
+    if red_tip:
+        body += f" It landed over a red spec tip ({red_tip}), with --fixes-red-tip."
+    writes = [Write(issue, ("issue", "comment", str(issue), "--body", body))]
+    if aim.ticket:
+        writes.append(Write(aim.ticket, ("issue", "close", str(aim.ticket), "--reason",
+                                         "completed")))
+    remove = (f"{shlex.join(['git', 'worktree', 'remove', str(source_wt)])} && "
+              if source_wt else "") + shlex.join(["git", "branch", "-D", aim.source])
+    cleanup = f"{shlex.join(['git', 'push', 'origin', '--delete', aim.source])} && {remove}"
+    for at, write in enumerate(writes):
+        try:
+            workflow.gh_out(main, *write.args,
+                            timeout=workflow.gh_timeout(workflow.GH_WRITE))
+        except RuntimeError as why:
+            raise Refused(f"{spec_branch} is pushed with {sha}, but {why}"
+                          f"{pending(why, writes[at:])}; then finish the cleanup: "
+                          f"`{cleanup}`") from why
+    say(f"commented {sha[:12]} on #{issue}"
+        + (f" and closed #{aim.ticket}" if aim.ticket else ""))
+
+    listed = run(["git", "ls-remote", "--heads", "origin", f"refs/heads/{aim.source}"], main,
+                 check=False)
+    if listed.returncode != 0 or listed.stdout.strip():
+        deleted = run(["git", "push", "--quiet", "origin", "--delete", aim.source], main,
+                      check=False)
+        if deleted.returncode == 0:
+            say(f"deleted {aim.source} from origin")
+        else:
+            warn(f"squash-ticket: warning: {spec_branch} is pushed with {sha}, but "
+                 f"deleting {aim.source} from origin failed "
+                 f"({deleted.stderr.strip() or deleted.stdout.strip()}); delete it by "
+                 f"hand: git push origin --delete {aim.source}")
+
+    if source_wt and here.resolve().is_relative_to(source_wt.resolve()):
+        say(f"you are inside {source_wt}, so it is kept; from elsewhere, remove it with: "
+            f"{remove}")
+    else:
+        try:
+            if source_wt:
+                git(main, "worktree", "remove", str(source_wt))
+            git(main, "branch", "--quiet", "-D", aim.source)
+            say(f"removed {aim.source}'s worktree and branch")
+        except Refused as why:
+            warn(f"squash-ticket: warning: {spec_branch} is pushed with {sha}, but removing "
+                 f"{aim.source}'s worktree and branch failed ({why}); remove them by hand: "
+                 f"{remove}")
+
+
+def main(argv):
+    workflow.clean_git_env()
+    parsed = parse(argv)
+    if parsed is None:
+        warn(USAGE)
+        return 2
+    try:
+        if parsed == PRINT_CI_WORKFLOW:
+            say(workflow.ci_workflow(workflow.read_config(str(Path.cwd()))).name)
+        else:
+            squash(*parsed)
+    except (Refused, RuntimeError, ValueError) as why:
+        warn(f"squash-ticket: {why}")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
