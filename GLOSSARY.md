@@ -22,6 +22,18 @@ Money moved into or out of the **Bankroll** for a reason other than playing; pos
 **Hourly Rate**:
 **Profit** divided by hours played, over the same set of **Sessions**.
 
+**Period**:
+The inclusive range of dates the figures cover: all time, or from one date to another. The **Bankroll** and the **Last-1,000-Hours Rate** are all-time whatever the Period.
+
+**BB/hour**:
+The **Hourly Rate** in big blinds at a $3 big blind, whatever was really played, rounded down to 0.1.
+
+**Winning Percentage**:
+The share of **Sessions** with a **Result** above zero. A Session that broke even is not a win.
+
+**Last-1,000-Hours Rate**:
+The **Hourly Rate** over the latest **Sessions** that add up to 1,000 hours or, where one straddles that line, just over. It exists only once more than 1,000 hours are played.
+
 **Matching Row**:
 A row that already holds exactly the values about to be added: the same date, hours and **Result** for a **Session**, or the same date and amount for a **Transfer**.
 

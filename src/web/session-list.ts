@@ -1,4 +1,4 @@
-// The Sessions, newest first.
+// Every Session, newest first.
 import { Component, computed, input } from '@angular/core';
 import type { InRow, Session } from '../sheet/index.ts';
 import { formatDate, formatHours, formatMoney } from './format.ts';

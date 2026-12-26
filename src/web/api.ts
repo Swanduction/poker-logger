@@ -1,6 +1,7 @@
 // The page's client for the HTTP API. Each call throws an ApiError when the server
 // refuses, fails or can't be reached.
 import type { ErrorBody, ErrorKind, ResultsAnswer } from '../server/answers.ts';
+import type { Period } from '../stats/index.ts';
 
 export type { ResultsAnswer } from '../server/answers.ts';
 
@@ -21,10 +22,10 @@ export class ApiError extends Error {
   }
 }
 
-async function get<T>(path: string): Promise<T> {
+async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
   let res: Response;
   try {
-    res = await fetch(`/api${path}`);
+    res = await fetch(`/api${path}`, { signal });
   } catch {
     throw new ApiError(null, 'Your PC could not be reached.');
   }
@@ -40,5 +41,11 @@ async function get<T>(path: string): Promise<T> {
 }
 
 export const api = {
-  results: () => get<ResultsAnswer>('/results'),
+  /** Everything the sheet holds, with the figures for `period`. */
+  results: ({ from, to }: Period, signal?: AbortSignal) => {
+    const query = new URLSearchParams();
+    if (from !== null) query.set('from', from);
+    if (to !== null) query.set('to', to);
+    return get<ResultsAnswer>(query.size === 0 ? '/results' : `/results?${query}`, signal);
+  },
 };

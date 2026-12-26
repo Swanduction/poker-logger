@@ -8,6 +8,8 @@
   --won: light-dark(#15703a, #5fd38d);
   --lost: light-dark(#b3261e, #ff8f86);
   --page: light-dark(#f7f9f8, #111613);
+  /* The graphs' one line: checked for contrast on --page in both modes. */
+  --series: light-dark(#257de0, #338ced);
 }
 body {
   margin: 0;
@@ -15,7 +17,13 @@ body {
 }
 /* The components' own elements wrap the blocks below; they lay out as blocks too. */
 app-root,
-session-list {
+period-picker,
+figures-view,
+trends-view,
+month-table,
+session-list,
+transfer-list,
+line-chart {
   display: block;
 }
 main {
@@ -67,7 +75,174 @@ button {
   margin-bottom: 1rem;
 }
 
-/* Tables: Sessions. */
+/* The views' links, kept in reach while a long list scrolls. */
+nav {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  justify-content: center;
+  background: var(--page);
+  border-bottom: 1px solid var(--line);
+}
+nav a {
+  flex: 0 1 8rem;
+  padding: 0.8rem 0.25rem;
+  text-align: center;
+  color: inherit;
+  text-decoration: none;
+  border-bottom: 3px solid transparent;
+}
+nav a[aria-current] {
+  border-color: var(--won);
+  font-weight: 600;
+}
+
+/* Choosing the Period. */
+.choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-bottom: 1rem;
+}
+.choices button {
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+}
+.choices button[aria-pressed='true'] {
+  background: var(--felt);
+  border-color: var(--felt);
+  color: #fff;
+}
+.choices .refresh {
+  margin-left: auto;
+}
+.choices button:disabled {
+  color: var(--muted);
+}
+.custom-period {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 0.75rem;
+  margin-bottom: 1rem;
+}
+.custom-period label {
+  display: grid;
+  gap: 0.25rem;
+}
+.custom-period input {
+  font: inherit;
+  min-height: 2.75rem;
+  box-sizing: border-box;
+}
+.custom-period p {
+  flex-basis: 100%;
+  margin: 0;
+}
+.dates {
+  margin: -0.25rem 0 1rem;
+}
+
+/* The figures, with their graph below on a phone and beside them on a desktop. */
+.figures-and-graph {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1.5rem;
+}
+.figures {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  align-content: start;
+  gap: 1rem;
+  margin: 0;
+}
+.figures .headline {
+  grid-column: 1 / -1;
+}
+.figures dt {
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+.figures dd {
+  margin: 0;
+  font-size: 1.5rem;
+  font-weight: 600;
+}
+.figures .headline dd {
+  font-size: 3rem;
+  line-height: 1.1;
+}
+.figures small {
+  color: var(--muted);
+  font-size: 0.9rem;
+  font-weight: 400;
+}
+@media (min-width: 56rem) {
+  .figures-and-graph {
+    grid-template-columns: 20rem minmax(0, 1fr);
+  }
+}
+.unreadable {
+  margin-top: 1.5rem;
+  padding: 0 1rem;
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+}
+
+/* Graphs. */
+h3 {
+  font-size: 1rem;
+  margin: 0 0 0.25rem;
+}
+.unreadable h3 {
+  margin-top: 1rem;
+}
+line-chart {
+  min-width: 0;
+}
+.readout {
+  margin: 0 0 0.25rem;
+}
+line-chart svg {
+  display: block;
+  touch-action: pan-y; /* a finger moving across reads the graph; up and down still scrolls */
+}
+line-chart svg text {
+  fill: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.grid-line {
+  stroke: var(--line);
+}
+.zero-line,
+.crosshair {
+  stroke: var(--muted);
+}
+.line {
+  fill: none;
+  stroke: var(--series);
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.wash {
+  fill: var(--series);
+  opacity: 0.1;
+}
+.dot {
+  fill: var(--series);
+  stroke: var(--page);
+  stroke-width: 2;
+}
+line-chart summary {
+  padding: 0.6rem 0;
+}
+
+/* Tables: Sessions, Transfers, months and the graphs' values. */
 table {
   width: 100%;
   border-collapse: collapse;

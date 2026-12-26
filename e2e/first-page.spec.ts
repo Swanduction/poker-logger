@@ -1,4 +1,4 @@
-// The first page: the Sessions list on made-up data, what it says when the sheet can't be
+// The first page: the Sessions list one tap away on made-up data, what it says when the sheet can't be
 // read, and what Android needs to offer to install the app. The last group checks the
 // controls of the `app` fixture itself, which every browser test leans on.
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Locator, Page } from '@playwright/test';
 import { BUILT_PAGE_DIR } from '../src/server/server.ts';
+import { sidewaysOverflow } from './layout.ts';
 import { expect, test } from './serve.ts';
 
 test.use({
@@ -22,8 +23,9 @@ test.use({
 
 const sessionList = (page: Page): Locator => page.getByRole('table', { name: 'Sessions' });
 
-/** Goes from the open page to the Sessions list, wherever the page keeps it: today, on the first screen. */
+/** Goes from the open page to the Sessions list, wherever the page keeps it: behind its own link. */
 async function openSessionList(page: Page): Promise<void> {
+  await page.getByRole('navigation').getByRole('link', { name: 'Sessions' }).click();
   await expect(page.getByRole('heading', { name: 'Sessions' })).toBeVisible();
 }
 
@@ -33,8 +35,9 @@ const listed = async (page: Page): Promise<string[][]> => {
   return Promise.all(rows.map((row) => row.getByRole('cell').allInnerTexts()));
 };
 
-test('The first screen lists Sessions newest first, with date, hours and Result', async ({ page }) => {
+test('The Sessions list shows Sessions newest first, with date, hours and Result', async ({ page }) => {
   await page.goto('/');
+  await openSessionList(page);
 
   await expect(sessionList(page)).toBeVisible();
   expect(await listed(page)).toEqual([
@@ -44,8 +47,7 @@ test('The first screen lists Sessions newest first, with date, hours and Result'
     ['Jan 3, 2025', '3', '−$150.50'],
     ['Jan 3, 2025', '4', '$200'],
   ]);
-  const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
-  expect(overflow).toBeLessThanOrEqual(0);
+  expect(await sidewaysOverflow(page)).toBe(0);
 });
 
 test('The page says the data is made up while the fake sheet is in use', async ({ page, app }) => {
