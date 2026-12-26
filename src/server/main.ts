@@ -2,6 +2,9 @@
 // the sheet they name and starts the server. This is the only file that reads the
 // environment. A setting it can't honour stops it, exit 1, with a message naming the
 // setting. SIGINT (Ctrl+C) or SIGTERM closes the server and exits 0.
+//
+// Its one argument, --live, is how the live service starts it (scripts/live/install). It
+// is an argument so that nothing in the live settings file can turn it off.
 import { createFakeSheet } from '../sheet/fake.ts';
 import type { ResultsSheet } from '../sheet/index.ts';
 import { MADE_UP } from '../sheet/made-up.ts';
@@ -37,15 +40,26 @@ function readSheetKind(env: Environment): 'fake' | 'google' {
   return kind;
 }
 
+/** Whether this is the live app: --live is given. */
+function readLive(args: string[]): boolean {
+  const unknown = args.find((arg) => arg !== '--live');
+  if (unknown !== undefined) throw new CannotStart(`${unknown} is not an argument it knows; the only one is --live.`);
+  return args.length > 0;
+}
+
 /**
  * POKER_LOGGER_LOGIN: the one Tailscale account let in. POKER_LOGGER_DEV_LOGIN=1: also
- * lets a browser on this PC in with no login, for made-up data only.
+ * lets a browser on this PC in with no login, for made-up data only and never in the live
+ * app.
  */
-function readAccess(env: Environment, sheetKind: 'fake' | 'google'): Access {
+function readAccess(env: Environment, sheetKind: 'fake' | 'google', live: boolean): Access {
   const login = setting(env, 'POKER_LOGGER_LOGIN');
   const devLogin = setting(env, 'POKER_LOGGER_DEV_LOGIN') ?? '0';
   if (devLogin !== '0' && devLogin !== '1') {
     throw new CannotStart(`POKER_LOGGER_DEV_LOGIN is ${devLogin}; it can be 1 (on) or 0 (off).`);
+  }
+  if (devLogin === '1' && live) {
+    throw new CannotStart("POKER_LOGGER_DEV_LOGIN lets anyone on this PC in, so the live app can't use it.");
   }
   if (devLogin === '1' && sheetKind !== 'fake') {
     throw new CannotStart(
@@ -69,10 +83,11 @@ function openSheet(kind: 'fake' | 'google'): ResultsSheet {
   }
 }
 
-async function start(env: Environment): Promise<RunningServer> {
+async function start(env: Environment, args: string[]): Promise<RunningServer> {
+  const live = readLive(args);
   const port = readPort(env);
   const sheetKind = readSheetKind(env);
-  const access = readAccess(env, sheetKind);
+  const access = readAccess(env, sheetKind, live);
   const sheet = openSheet(sheetKind);
   try {
     return await startServer({ sheet, access, port });
@@ -84,7 +99,7 @@ async function start(env: Environment): Promise<RunningServer> {
   }
 }
 
-const server = await start(process.env).catch((err: unknown) => {
+const server = await start(process.env, process.argv.slice(2)).catch((err: unknown) => {
   if (!(err instanceof CannotStart)) throw err;
   console.error(`poker-logger: ${err.message}`);
   process.exit(1);

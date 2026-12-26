@@ -15,6 +15,7 @@
 - **Start**: `POKER_LOGGER_DEV_LOGIN=1 pnpm start`, then open http://127.0.0.1:4300. It uses the fake sheet; `POKER_LOGGER_PORT` picks another port.
 - **Smoke test**: open the page at phone width. It shows "Made-up data", an all-time Profit of $3,005 and its graph. Tap Sessions: the list starts with Dec 12, 2026 and a Result of $655.
 - **Browser tests**: `pnpm e2e` (CI-only in `scripts/check`).
+- **The player's live app**: `docs/running-live.md`. It is theirs: an agent that runs `scripts/live/` sets all four place variables in `scripts/live/live.py` to throwaway ones.
 
 <!-- starter:begin -->
 ## Agent docs

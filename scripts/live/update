@@ -1,0 +1,316 @@
+#!/usr/bin/env python3
+"""Updates the live app: fetches, builds a ref in a new release folder, switches the
+service to it and checks that it answers. scripts/live/install comes first.
+
+    scripts/live/update [--ref <ref>]
+
+<ref> is a branch on the remote (the default is main), a tag or a commit, tried in that
+order. A branch is always the remote's, as just fetched.
+
+Exit 0: the app runs the commit printed last. Otherwise it says why, and:
+
+- until the switch, the running release is not touched;
+- after it, when the new release doesn't answer in time or the update is interrupted, the
+  previous release is put back and restarted, or, when there is none, the service is
+  stopped. A second Ctrl-C doesn't cut that short.
+
+Exit 130 is an interrupted update, 1 any other failure. A successful update keeps the new
+release and the last one that answered before it, and removes the rest; a failed one
+removes only its own.
+
+An update killed outright (kill -9, or WSL shut down) can't put anything back, so the next
+one starts by doing that.
+"""
+import argparse
+import http.client
+import os
+import re
+import sys
+import time
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from live import (LIMITS, Failed, Interrupted, Live, check_interrupted,  # noqa: E402
+                  is_port, limit, linked_folder, main, point_link, quick,
+                  remove_folder, run_step, say)
+
+# The header Tailscale names the signed-in account in (src/server/access.ts).
+LOGIN_HEADER = "Tailscale-User-Login"
+
+
+def read_settings(path):
+    """The settings file, as systemd's EnvironmentFile= reads its simple lines."""
+    values = {}
+    try:
+        with open(path, encoding="utf-8") as file:
+            lines = [line.strip() for line in file]
+    except FileNotFoundError:
+        raise Failed(f"{path} is missing; run scripts/live/install first.") from None
+    for line in lines:
+        if line.startswith(("#", ";")) or "=" not in line:
+            continue
+        name, _, value = line.partition("=")
+        value = value.strip()
+        if len(value) > 1 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        values[name.strip()] = value.strip()
+    return values
+
+
+class Update:
+    def __init__(self, live):
+        self.live = live
+        for path in (live.repo, live.unit):
+            if not os.path.exists(path):
+                raise Failed(f"{path} is missing; run scripts/live/install first.")
+        settings = read_settings(live.settings)
+        self.login = settings.get("POKER_LOGGER_LOGIN", "")
+        self.port = settings.get("POKER_LOGGER_PORT", "")
+        # Found here, before a build that would only end in putting the old release back.
+        if not self.login:
+            raise Failed(f"set POKER_LOGGER_LOGIN in {live.settings} to your Tailscale login; "
+                         "the app won't start without it.")
+        if not is_port(self.port):
+            raise Failed(f"set POKER_LOGGER_PORT in {live.settings} to a port (1 to 65535).")
+        if os.environ.get("POKER_LOGGER_LIVE_PORT", self.port) != self.port:
+            raise Failed(f"{live.settings} says port {self.port}, and POKER_LOGGER_LIVE_PORT "
+                         f"says {live.port}. Make them the same.")
+        if settings.get("POKER_LOGGER_DEV_LOGIN", "") not in ("", "0"):
+            raise Failed(f"remove POKER_LOGGER_DEV_LOGIN from {live.settings}; "
+                         "the live app won't start with it.")
+        self.limits = {name: limit(name) for name in LIMITS}
+
+    def run(self, ref):
+        previous = self.recover()
+        try:
+            self.clear_git_leftovers()
+            run_step("fetch", ["git", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "fetch",
+                               "--quiet", "--prune", "--tags", "--force", "origin"],
+                     self.limits["fetch"], self.live.repo)
+            commit = self.resolve(ref)
+            release = self.new_release_path(commit)
+        except (Failed, Interrupted):
+            self.say_untouched(previous)
+            raise
+        try:
+            say(f"Building {commit} ({ref}) in {release}")
+            run_step("checkout", ["git", "worktree", "add", "--quiet", "--detach", release, commit],
+                     self.limits["fetch"], self.live.repo)
+            run_step("setup", [os.path.join(release, "scripts", "setup")],
+                     self.limits["setup"], release)
+            run_step("build", ["pnpm", "run", "build"], self.limits["build"], release)
+            self.switch_to(release)
+        except BaseException:
+            self.undo(release, previous)
+            raise
+        self.remove_releases(keep=(release, previous))
+        say(f"\nThe live app runs {commit}\non http://127.0.0.1:{self.port}, from {release}")
+
+    def recover(self):
+        """Finishes what a killed update left undone, and gives the release that is then
+        current: the last that answered, or None when none ever did."""
+        current, answered = linked_folder(self.live.current), linked_folder(self.live.answered)
+        if current != answered and current is not None and self.came_up(current):
+            point_link(self.live.answered, current)  # killed just before this was noted
+            return current
+        served = self.served_folder()
+        if current == answered and served in (None, answered):
+            return answered
+        say("An earlier update was cut short.")
+        self.go_back_to(answered, restart=served != answered)
+        return answered
+
+    def came_up(self, release):
+        """Whether a release whose start nobody saw through answers."""
+        if self.served_folder() not in (None, release):
+            return False  # it was never started
+        try:
+            return self.wait_for_answer(release, check_interrupted)
+        except Interrupted:
+            return False  # go back first; the next step stops
+
+    def served_folder(self):
+        """The folder the service's process runs in, or None when it has none."""
+        try:
+            return os.readlink(f"/proc/{self.service_pid()}/cwd")
+        except OSError:
+            return None
+
+    def service_pid(self):
+        return self.live.systemctl("show", "--property=MainPID", "--value", self.live.service)
+
+    def clear_git_leftovers(self):
+        """Removes the lock files a killed git left in the clone, which would stop every
+        git after it. Nobody else uses the clone: this process holds the live copy's lock."""
+        folder = os.path.join(self.live.repo, ".git")
+        for parent, _, files in os.walk(folder):
+            for name in files:
+                # `locked` marks a worktree whose checkout never finished.
+                if name.endswith(".lock") or (
+                        name == "locked" and os.path.dirname(parent) == f"{folder}/worktrees"):
+                    os.unlink(os.path.join(parent, name))
+        self.prune_worktrees()
+
+    def resolve(self, ref):
+        branch = re.sub(r"^(refs/)?(heads|remotes/origin)/|^origin/", "", ref)
+        tag = re.sub(r"^(refs/)?tags/", "", ref)
+        names = [f"refs/remotes/origin/{ref}", f"refs/remotes/origin/{branch}", f"refs/tags/{tag}"]
+        # Nothing else is looked up as it is: the clone's own `main` is as old as the clone.
+        if re.fullmatch(r"[0-9a-fA-F]{4,40}", ref):
+            names.append(ref)
+        for name in names:
+            try:
+                return quick("git", "-C", self.live.repo, "rev-parse", "--verify", "--quiet",
+                             "--end-of-options", f"{name}^{{commit}}")
+            except Failed:
+                continue
+        raise Failed(f"there is no {ref} on the remote. Is it pushed?")
+
+    def new_release_path(self, commit):
+        numbers = [int(name.split("-")[0]) for name in os.listdir(self.live.releases)
+                   if re.match(r"\d+-", name)]
+        return os.path.join(self.live.releases, f"{max(numbers, default=0) + 1:04}-{commit[:12]}")
+
+    def switch_to(self, release):
+        check_interrupted()
+        say("==> start")
+        point_link(self.live.current, release)
+        self.live.systemctl("restart", self.live.service)
+        if not self.wait_for_answer(release, check_interrupted):
+            raise Failed(f"start failed: the new release didn't answer within "
+                         f"{self.limits['start']:g} seconds. Its log: {self.log_command()}")
+        point_link(self.live.answered, release)
+
+    def undo(self, release, previous):
+        """Leaves things as they were before `release`. Never raises Failed: the reason
+        for undoing is the one to report."""
+        if linked_folder(self.live.current) == release:
+            self.go_back_to(previous)
+        else:
+            self.say_untouched(previous)
+        if self.may_be_served(release):
+            say(f"Kept {release}, because the service may still be running it.")
+            return
+        remove_folder(release)
+        self.prune_worktrees()
+
+    def may_be_served(self, release):
+        try:
+            return self.served_folder() == release
+        except Failed:
+            return True
+
+    def go_back_to(self, previous, restart=True):
+        """Makes `previous` current and the service run it, or stops the service when there
+        is none. Says what came of it, and never raises Failed."""
+        try:
+            if previous is None:
+                if os.path.lexists(self.live.current):
+                    os.unlink(self.live.current)
+                self.live.systemctl("stop", self.live.service)
+                say("There is no previous release to go back to, so the service is stopped.")
+                return
+            point_link(self.live.current, previous)
+            if restart:
+                self.live.systemctl("restart", self.live.service)
+            if self.wait_for_answer(previous):
+                say(f"Went back to the previous release, {self.commit_of(previous)}, "
+                    "and it answers.")
+            else:
+                say(f"Went back to the previous release, {self.commit_of(previous)}, but it "
+                    f"doesn't answer either. Its log: {self.log_command()}")
+        except Failed as why:
+            say(f"Going back failed: {why}")
+
+    def wait_for_answer(self, release, check=lambda: None):
+        deadline = time.monotonic() + self.limits["start"]
+        while True:
+            check()
+            if self.answers(release):
+                return True
+            if time.monotonic() > deadline:
+                return False
+            time.sleep(0.1)
+
+    def answers(self, release):
+        """Whether the service's own process runs `release`, holds the port and lets the
+        player in. Another program on the port would otherwise pass for it."""
+        pid = self.service_pid()
+        try:
+            if os.readlink(f"/proc/{pid}/cwd") != release or not listens(pid, int(self.port)):
+                return False
+        except OSError:
+            return False  # it has ended, or there is none
+        connection = http.client.HTTPConnection("127.0.0.1", int(self.port), timeout=2)
+        try:
+            connection.request("GET", "/", headers={LOGIN_HEADER: self.login})
+            return connection.getresponse().status == 200
+        except (OSError, http.client.HTTPException):
+            return False
+        finally:
+            connection.close()
+
+    def remove_releases(self, keep):
+        for name in sorted(os.listdir(self.live.releases)):
+            path = os.path.join(self.live.releases, name)
+            if path not in keep:
+                remove_folder(path)
+        self.prune_worktrees()
+
+    def prune_worktrees(self):
+        """Makes git forget the releases whose folders are gone."""
+        try:
+            quick("git", "-C", self.live.repo, "worktree", "prune")
+        except Failed as why:
+            say(str(why))
+
+    def commit_of(self, release):
+        try:
+            return quick("git", "-C", release, "rev-parse", "HEAD")
+        except Failed:
+            return os.path.basename(release)  # it names the commit too
+
+    def log_command(self):
+        return f"journalctl --user -u {self.live.service} -n 50"
+
+    def say_untouched(self, previous):
+        if previous is None:
+            say("No release is installed yet, and none was started.")
+        elif not self.may_be_served(previous):
+            say(f"The live app was not touched: its release is still {self.commit_of(previous)}, "
+                "but the service isn't running it.")
+        else:
+            say(f"The live app was not touched: it is still on {self.commit_of(previous)}.")
+
+
+def listens(pid, port):
+    """Whether process `pid` listens on 127.0.0.1:`port`."""
+    with open("/proc/net/tcp", encoding="ascii") as file:
+        rows = [line.split() for line in file][1:]
+    sockets = {f"socket:[{row[9]}]" for row in rows
+               if row[1] == f"0100007F:{port:04X}" and row[3] == "0A"}  # 0A: LISTEN
+    folder = f"/proc/{pid}/fd"
+    return any(os.readlink(os.path.join(folder, fd)) in sockets for fd in os.listdir(folder))
+
+
+def parse_args():
+    limits = "\n".join(f"  {name:<6} {seconds:>4}  {variable}"
+                       for name, (variable, seconds) in LIMITS.items())
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=f"Time limits in seconds, and the variable that changes each:\n{limits}")
+    parser.add_argument("--ref", default="origin/main", help="what to build (default: %(default)s)")
+    return parser.parse_args()
+
+
+def update(ref):
+    live = Live()
+    if not os.path.isdir(live.dir):
+        raise Failed(f"{live.dir} is missing; run scripts/live/install first.")
+    live.lock()
+    Update(live).run(ref)
+
+
+if __name__ == "__main__":
+    args = parse_args()
+    sys.exit(main("update", lambda: update(args.ref)))

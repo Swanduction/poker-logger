@@ -16,9 +16,9 @@ export interface MainProcess {
   kill(signal: NodeJS.Signals): void;
 }
 
-/** Runs `node src/server/main.ts` with only PATH and `env` in its environment. */
-export function runMain(env: Record<string, string>): MainProcess {
-  const child = spawn(process.execPath, ['src/server/main.ts'], {
+/** Runs `node src/server/main.ts <args>` with only PATH and `env` in its environment. */
+export function runMain(env: Record<string, string>, args: string[] = []): MainProcess {
+  const child = spawn(process.execPath, ['src/server/main.ts', ...args], {
     cwd: REPO,
     env: { PATH: process.env.PATH, ...env },
     stdio: ['ignore', 'pipe', 'pipe'],
