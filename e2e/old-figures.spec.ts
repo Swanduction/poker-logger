@@ -1,0 +1,172 @@
+// Figures that may be out of date always say so, and none stay after a refusal: every way
+// they can come to be on screen, against everything that can happen next.
+import type { Page } from '@playwright/test';
+import { open } from './reading.ts';
+import { expect, test, type App } from './serve.ts';
+
+test.use({
+  seed: {
+    sessions: [['2025-01-10', 4, 200], ['2026-03-10', 5, 100]],
+    transfers: [['2025-01-01', 1000]],
+  },
+  // So that a test can refuse a save and fail the load after it: the server does one at a time.
+  serviceWorkers: 'block',
+});
+
+const isLoad = ({ method, url }: Request) => method === 'GET' && new URL(url).pathname.startsWith('/api');
+const choose = (page: Page, period: string) =>
+  page.getByRole('group', { name: 'Period' }).getByRole('button', { name: period }).click();
+
+/** Does `what`, and waits until the load that it starts has ended. */
+async function andLoad(page: Page, what: () => Promise<unknown>): Promise<void> {
+  const answered = page.waitForResponse((res) => res.url().includes('/api/results'));
+  await what();
+  await (await answered).finished();
+  await expect(page.locator('.load-error button:disabled')).toHaveCount(0);
+}
+const reload = (page: Page) => andLoad(page, () => page.getByRole('button', { name: /^(Refresh|Try again)$/ }).last().click());
+
+async function add(page: Page): Promise<void> {
+  await page.getByRole('link', { name: 'Add Transfer' }).click();
+  await page.getByRole('radio', { name: 'Money in' }).check();
+  await page.getByRole('textbox', { name: 'Amount' }).fill('50');
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+}
+
+/** How the figures came to be on screen, or not. All time is chosen. */
+const BEFORE: Record<string, (page: Page, app: App) => Promise<void>> = {
+  loaded: async () => {},
+  'from the phone': async (page, app) => {
+    app.answer502('/api');
+    await page.goto('about:blank');
+    await page.clock.setFixedTime(new Date('2026-12-28T19:00:00Z'));
+    await andLoad(page, () => page.goto('/'));
+  },
+  'kept through a failed load': async (page, app) => {
+    app.sheet.failNext('did-not-happen', 'read');
+    await reload(page);
+  },
+  'kept while the PC is away': async (page, app) => {
+    app.answer502('/api');
+    await reload(page);
+  },
+  refused: async (page, app) => {
+    app.refuseAccess();
+    await reload(page);
+  },
+};
+
+/** What happens next. */
+const NEXT: Record<string, (page: Page, app: App) => Promise<void>> = {
+  nothing: async () => {},
+  'another Period and back, both on their way': async (page, app) => {
+    const held = app.holdAnswers(isLoad);
+    await choose(page, 'This year');
+    await expect.poll(() => held.length).toBe(1);
+    await choose(page, 'All time');
+    await expect.poll(() => held.length).toBe(2);
+  },
+  'another Period and back, both failing': async (page, app) => {
+    app.answer502('/api');
+    await andLoad(page, () => choose(page, 'This year'));
+    await andLoad(page, () => choose(page, 'All time'));
+  },
+  'a load on its way': async (page, app) => {
+    const held = app.holdAnswers(isLoad);
+    await page.getByRole('button', { name: /^(Refresh|Try again)$/ }).last().click();
+    await expect.poll(() => held.length).toBe(1);
+  },
+  'a load that fails': async (page, app) => {
+    app.sheet.failNext('did-not-happen', 'read');
+    await reload(page);
+  },
+  'a load that works': (page) => reload(page),
+  'a load that is refused': async (page, app) => {
+    app.refuseAccess();
+    await reload(page);
+  },
+  'a save, its load on its way': async (page, app) => {
+    const held = app.holdAnswers(isLoad);
+    await add(page);
+    await expect.poll(() => held.length).toBe(1);
+  },
+  'a save, its load failing': async (page, app) => {
+    app.answer502(isLoad);
+    await andLoad(page, () => add(page));
+  },
+  'a save, its load working': (page) => andLoad(page, () => add(page)),
+  'a save that is refused, while loads fail': async (page, app) => {
+    app.answer502(isLoad);
+    await page.route('**/api/transfers', (route) => route.fulfill({ status: 403, body: 'Forbidden' }));
+    await add(page);
+    await expect(page.getByRole('region', { name: 'Kept on this phone' })).toContainText('Not saved:');
+  },
+};
+
+/** What is on screen: figures said to be current, figures said to be old, or none. */
+const TABLE = `
+                                           | loaded  | from the phone | kept through a failed load | kept while the PC is away | refused
+nothing                                    | current | old            | old                        | old                       | none
+another Period and back, both on their way | current | old            | old                        | old                       | none
+another Period and back, both failing      | old     | old            | old                        | old                       | none
+a load on its way                          | current | old            | old                        | old                       | none
+a load that fails                          | old     | old            | old                        | old                       | none
+a load that works                          | current | current        | current                    | current                   | current
+a load that is refused                     | none    | none           | none                       | none                      | none
+a save, its load on its way                | current | old            | old                        | old                       | none
+a save, its load failing                   | old     | old            | old                        | old                       | none
+a save, its load working                   | current | current        | current                    | current                   | current
+a save that is refused, while loads fail   | none    | none           | none                       | none                      | none`;
+
+const shown = (page: Page): Promise<string> =>
+  page.evaluate(() => {
+    if (document.querySelector('figures-view, session-list') === null) return 'none';
+    const note = document.querySelector('.load-error')?.textContent ?? '';
+    return note.includes('may be out of date') ? 'old' : note === '' ? 'current' : `with ${note}`;
+  });
+
+const [, header, ...rows] = TABLE.split('\n').map((line) => line.split('|').map((cell) => cell.trim()));
+for (const [next, ...cells] of rows) {
+  test(`After ${next}, the page says how old its figures are`, async ({ page, app }) => {
+    for (const [i, expected] of cells.entries()) {
+      const before = header![i + 1]!;
+      app.answerNormally();
+      await page.unrouteAll();
+      if (app.sheet.rows('transfers').length > 1) app.sheet.changeRow('transfers', 3, [null, null]); // the last save's
+      await page.clock.setFixedTime(new Date('2026-12-26T19:00:00Z'));
+      await page.goto('about:blank');
+      await andLoad(page, () => page.goto('/'));
+      await andLoad(page, () => choose(page, 'This year'));
+      await andLoad(page, () => choose(page, 'All time'));
+      await BEFORE[before]!(page, app);
+      app.answerNormally();
+
+      await NEXT[next!]!(page, app);
+
+      await expect.poll(() => shown(page), `${before}: the figures`).toBe(expected);
+      await open(page, 'Sessions');
+      await expect.poll(() => shown(page), `${before}: the list`).toBe(expected);
+    }
+  });
+}
+
+test('After a save that is refused, none are left on the phone either, whatever the next load says', async ({ page, app }) => {
+  await andLoad(page, () => page.goto('/'));
+  await NEXT['a save that is refused, while loads fail']!(page, app);
+  await expect(page.getByRole('alert').filter({ hasText: 'Access was refused' })).toBeVisible();
+  await andLoad(page, () => page.reload());
+  await expect(page.getByRole('alert').filter({ hasText: 'All time was never loaded on this phone' })).toBeVisible();
+  expect(await shown(page)).toBe('none');
+});
+
+test('A Period that is still loading is not said to have failed because the one before did', async ({ page, app }) => {
+  await andLoad(page, () => page.goto('/'));
+  app.answer502('/api');
+  await andLoad(page, () => choose(page, 'This year'));
+  await expect(page.locator('.load-error')).toContainText('This year was never loaded');
+  const held = app.holdAnswers(isLoad);
+  await choose(page, 'Last 90 days');
+  await expect.poll(() => held.length).toBe(1);
+  await expect(page.getByText('Loading…')).toBeVisible();
+  await expect(page.locator('.load-error')).toHaveCount(0);
+});

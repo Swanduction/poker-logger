@@ -1,6 +1,6 @@
 // A try to save whose outcome is unknown may be in the sheet. Whatever the player does
-// next, the page must say so until something settles it: first the sequences that once
-// went wrong, then generated ones.
+// next, the page must say so until something settles it, opened again or open twice too:
+// first the sequences that once went wrong, then generated ones, then every pair of tries.
 import type { Page, Request } from '@playwright/test';
 import { expect, test, type App } from './serve.ts';
 
@@ -28,12 +28,12 @@ async function typeSession(page: Page): Promise<void> {
   await page.getByRole('textbox', { name: 'Result' }).fill('150');
 }
 
-/** Adds the Session with an unknown outcome, and leaves its form open. */
+/** Adds the Session with an unknown outcome, which leaves it an Unsaved Entry on the first screen. */
 async function addInDoubt(page: Page, app: App, how: 'unknown-and-written' | 'unknown-and-not-written'): Promise<void> {
   await typeSession(page);
   app.sheet.failNext(how);
   await button(page, 'Save').click();
-  await expect(main(page)).toContainText('It may have been saved.');
+  await expect(main(page)).toContainText('It may have been saved:');
 }
 
 const isWrite = ({ method }: { method: string }) => method !== 'GET';
@@ -41,6 +41,7 @@ const isWrite = ({ method }: { method: string }) => method !== 'GET';
 test('A form closed while its retry has no answer leaves the doubt on the page', async ({ page, app }) => {
   await addInDoubt(page, app, 'unknown-and-written');
   app.leaveUnanswered(isWrite);
+  await button(page, 'Edit').click();
   await button(page, 'Save').click();
   await expect.poll(() => app.requests.filter(isWrite).length).toBe(2);
   await button(page, 'Close').click();
@@ -62,12 +63,12 @@ test('A first try closed before its answer is shown as still saving', async ({ p
 
 test('Another form with the same values does not say "Not saved" of an add in doubt', async ({ page, app }) => {
   await addInDoubt(page, app, 'unknown-and-written');
-  await button(page, 'Cancel').click();
   await typeSession(page);
   app.sheet.failNext('did-not-happen', 'write');
   await button(page, 'Save').click();
   await expect(main(page)).toContainText('The sheet could not be reached.');
-  await expect(main(page)).toContainText('It may have been saved.');
+  await expect(main(page)).toContainText(`It may have been saved: ${ADDED}`);
+  await expect(main(page)).toContainText(`Didn’t go through: ${ADDED}`);
   await expect(main(page)).not.toContainText('Not saved');
 });
 
@@ -99,7 +100,6 @@ test('Another form with the same values does not say "Not saved" of an edit in d
 
 test('An add in doubt that is entered again and added is no longer in doubt', async ({ page, app }) => {
   await addInDoubt(page, app, 'unknown-and-not-written');
-  await button(page, 'Cancel').click();
   await typeSession(page);
   await button(page, 'Save').click();
   await expect(main(page)).toContainText(`Saved: ${ADDED}`);
@@ -125,25 +125,24 @@ const editTransfer = async (page: Page) => {
 };
 const notice = (page: Page, text: string) => page.locator('.notice').filter({ hasText: text });
 
-test('A doubt cannot be dismissed while the same entry is being sent again', async ({ page, app }) => {
+test('An add in doubt cannot be discarded while it is being sent again', async ({ page, app }) => {
   await addTransfer(page);
   app.sheet.failNext('unknown-and-written');
   await button(page, 'Save').click();
-  await expect(main(page)).toContainText('It may have been saved.');
+  const doubt = notice(page, `It may have been saved: ${TRANSFER}`);
+  await expect(doubt).toBeVisible();
 
   app.sheet.changeRow('transfers', 3, [null, null]); // out of the way, so that the retry gets as far as failing
   app.sheet.failNext('did-not-happen', 'write');
   const held = app.sheet.holdNext('write');
-  await button(page, 'Save').click();
+  await button(page, 'Retry').click();
   await held.reached;
-  const doubt = notice(page, `It may have been saved: ${TRANSFER}`);
-  await expect(doubt.getByRole('button', { name: 'Dismiss' })).toBeDisabled();
-  await button(page, 'Close').click();
-  await expect(doubt.getByRole('button', { name: 'Dismiss' })).toBeDisabled();
+  await expect(doubt.getByRole('button', { name: 'Discard' })).toBeDisabled();
   held.release();
   await expect(notice(page, 'The sheet could not be reached.')).toContainText(`It may have been saved: ${TRANSFER}`);
   await expect(main(page)).not.toContainText('Not saved');
-  await doubt.getByRole('button', { name: 'Dismiss' }).click();
+  await doubt.getByRole('button', { name: 'Discard' }).click();
+  await button(page, 'Yes, discard it').click();
   await expect(main(page)).not.toContainText('may have been saved');
 });
 
@@ -164,6 +163,27 @@ for (const [how, rows, answer] of [
     await expect(main(page)).not.toContainText('may have been saved');
   });
 }
+
+test('Word that an edit was not saved outlives its form, though the edit is sent again and fails there', async ({ page, app }) => {
+  const failEdit = async () => {
+    await editTransfer(page);
+    app.sheet.failNext('did-not-happen', 'write');
+    await button(page, 'Save').click();
+  };
+  const held = app.holdAnswers((request) => request.method === 'PUT');
+  await failEdit();
+  await expect.poll(() => held.length).toBe(1);
+  await button(page, 'Close').click();
+  held[0]!.release();
+  await expect(page.locator('.notice')).toHaveText(/^\s*Not saved:.*\(edit\)/);
+  app.answerNormally();
+
+  await failEdit();
+  await expect(page.locator('entry-form .outcome')).toContainText('Not saved.');
+  await expect(page.locator('.notice')).toHaveCount(0); // the form says it
+  await button(page, 'Cancel').click();
+  await expect(page.locator('.notice')).toHaveText(/^\s*Not saved:.*\(edit\)/);
+});
 
 test('"Save anyway" searches nothing, so it does not settle an edit to the same values', async ({ page, app }) => {
   app.sheet.putRows('transfers', [['2026-12-26', 300]]);
@@ -211,17 +231,20 @@ test('An add that was not saved is kept, whatever becomes of an edit to the same
     held.release();
     await expect(notice(page, 'The sheet could not be reached.')).toBeVisible();
   };
-  const link = page.getByRole('link', { name: 'Open the form' });
+  const edit = page.getByRole('button', { name: 'Edit', exact: true });
 
   // Saved by an edit after the add failed.
   await leaveFailingAdd();
   await editTransfer(page);
   await button(page, 'Save').click();
   await expect(main(page)).toContainText(`Saved: ${TRANSFER}`);
-  await expect(link).toBeVisible();
-  await link.click();
+  await expect(edit).toBeVisible();
+  await edit.click();
   await expect(page.getByRole('textbox', { name: 'Amount' })).toHaveValue('300');
   await button(page, 'Cancel').click();
+  await button(page, 'Discard').click();
+  await button(page, 'Yes, discard it').click();
+  await expect(notice(page, 'The sheet could not be reached.')).toHaveCount(0);
 
   // In doubt by an edit before the add fails.
   app.sheet.changeRow('transfers', 2, ['2026-01-01', 1000]);
@@ -233,7 +256,7 @@ test('An add that was not saved is kept, whatever becomes of an edit to the same
   await button(page, 'Cancel').click();
   await leaveFailingAdd();
   await expect(main(page)).not.toContainText('Not saved');
-  await link.click();
+  await edit.click();
   await expect(page.getByRole('textbox', { name: 'Amount' })).toHaveValue('300');
 });
 
@@ -317,128 +340,237 @@ const MONEY: Record<number, string> = {
 };
 const WORDS = /\w{3} \d+, \d{4}, (?:\d+ hours, )?−?\$[\d,]+/;
 
-interface Write {
-  /** The address of the form it comes from. */
-  address: string;
-  words: string;
-  /** The row it is for, or `add`. */
-  row: string;
-  addAnyway: boolean;
-}
-function sentBy(request: Request): Write {
+/** The words of what a write asks for. */
+function sentBy(request: Request): string {
   const body = request.postDataJSON();
   const { date, hours, resultCents, amountCents } = body.to ?? body;
-  const words = [DATES[date], ...(hours === undefined ? [] : [`${hours} hours`]), MONEY[resultCents ?? amountCents]].join(', ');
-  const kind = hours === undefined ? 'transfer' : 'session';
-  const row = /\d+$/.exec(new URL(request.url()).pathname)?.[0];
-  return {
-    address: row === undefined ? `#add-${kind}` : `#edit-${kind}-${row}`,
-    words,
-    row: row ?? 'add',
-    addAnyway: body.addAnyway === true,
-  };
+  return [DATES[date], ...(hours === undefined ? [] : [`${hours} hours`]), MONEY[resultCents ?? amountCents]].join(', ');
 }
+
+/**
+ * What the page says of a try, in a letter: M it may have been saved, N not saved, F didn't go
+ * through (though an equal one may be in the sheet, or on its way there), S saved, W still
+ * saving, = already in the sheet, ≠ its row had changed, G seen to by another page.
+ */
+type Code = 'M' | 'N' | 'F' | 'S' | 'W' | '=' | '≠' | 'G';
+const CODES: Record<string, Code> = {
+  'It may have been saved': 'M', 'Not saved': 'N', 'Didn’t go through': 'F', Saved: 'S', 'Still saving': 'W',
+  'Not added now': '=', 'Your sheet already has this Transfer': '=', 'Your sheet already has this Session': '=',
+  'Not written now': '≠', 'Nothing was written now': '≠', 'Nothing was sent from here': 'G',
+};
 
 interface ModelTry {
   words: string;
+  /** The row it is for, or `a` for an add. */
   row: string;
-  sending: boolean;
+  /** Whether it is an Unsaved Entry, not just word of a try. */
+  entry: boolean;
+  /** The page its request is on the way from, or null. */
+  from: number | null;
   unknown: boolean;
+  matching: boolean;
+  /** Counts its changes, so that a try can be told from what it was. */
+  version: number;
 }
 
-/** What the page ought to know, worked out from the requests, the answers and the taps alone. */
-class Expected {
-  /** Each try that may be in the sheet, or is on its way there. */
-  tries: ModelTry[] = [];
-  /** The words last sent from the form at each address. */
-  readonly lastSent = new Map<string, string>();
-  /** The adds that ended unsaved after their form was left, by address. */
-  readonly kept = new Map<string, string>();
-  /** The tries whose last answer said for certain that nothing was saved, by row and words. */
-  readonly failed = new Set<string>();
-
-  of({ words, row }: { words: string; row: string }): ModelTry | undefined {
-    return this.tries.find((t) => t.words === words && t.row === row);
-  }
-
-  /** Gives what to do with the answer, `kind` being the server's word for it. */
-  sent(write: Write): (kind: string | undefined, status: number, onScreen: boolean) => void {
-    const { address, words, row } = write;
-    this.lastSent.set(address, words);
-    this.failed.delete(`${row}: ${words}`);
-    // Only a doubt that stood when an add was sent is older than the add's search. Sending
-    // or doubting again makes a new object, so one that has moved on since isn't among these.
-    const before = this.tries.filter((t) => t.words === words && t.unknown);
-    const change = (to: Partial<ModelTry>) => {
-      const now = { words, row, sending: false, unknown: false, ...this.of(write), ...to };
-      this.tries = [...this.tries.filter((t) => t !== this.of(write)), ...(now.sending || now.unknown ? [now] : [])];
-    };
-    change({ sending: true });
-
-    return (kind, status, onScreen) => {
-      const searched = kind === 'matching' || (kind === 'added' && !write.addAnyway);
-      if (kind === 'outcome-unknown' || status === 502) change({ sending: false, unknown: true });
-      else change({ sending: false, ...(searched || kind === 'edited' ? { unknown: false } : {}) });
-      // The search came after the doubt, and before the answer of a try that is on its way again.
-      // A match may be that try's own first sending, so only finding nothing clears it.
-      if (searched) {
-        this.tries = this.tries
-          .map((t) => (before.includes(t) && !(kind === 'matching' && t.sending) ? { ...t, unknown: false } : t))
-          .filter((t) => t.sending || t.unknown);
-      }
-      const refused = status === 403 || kind === 'sheet-failed' || kind === 'invalid-entry';
-      if (refused && !this.of(write)?.unknown) this.failed.add(`${row}: ${words}`);
-      if (row === 'add' && kind !== 'added' && !onScreen) this.kept.set(address, words);
-    };
-  }
-
-  dismissed({ text, row }: ShownNotice): void {
-    const words = WORDS.exec(text)![0];
-    if (text.includes('may have been saved: ')) this.tries = this.tries.filter((t) => t !== this.of({ words, row }));
-    if (row === 'add') for (const [address, kept] of this.kept) if (kept === words) this.kept.delete(address);
-  }
-
-  /** What is wrong with what the page says, if anything. */
-  faults(shown: Shown): string[] {
-    const doubted = new Set(this.tries.filter((t) => t.unknown).map((t) => t.words));
-    const sending = new Set(this.tries.filter((t) => t.sending).map((t) => t.words));
-    const firstTries = this.tries.filter((t) => !t.unknown).map((t) => t.words);
-    const last = this.lastSent.get(shown.address) ?? 'nothing';
-    const says = (what: string): string[] => [
-      ...shown.notices.filter(({ text }) => text.includes(`${what}: `)).map(({ text }) => WORDS.exec(text)![0]),
-      ...(shown.outcome.includes(`${what}.`) || shown.outcome.startsWith(`${what}:`) ? [last] : []),
-    ];
-    const [maybe, not, still] = [says('may have been saved'), says('Not saved'), says('Still saving')];
-    return [
-      ...[...doubted].filter((w) => !maybe.includes(w)).map((w) => `not shown as in doubt: ${w}`),
-      ...[...doubted].filter((w) => not.includes(w)).map((w) => `"Not saved" though in doubt: ${w}`),
-      ...shown.notices
-        .filter(({ text, row }) => text.includes('Not saved: ') && !this.failed.has(`${row}: ${WORDS.exec(text)![0]}`))
-        .map(({ text }) => `not known to have failed: ${text}`),
-      ...maybe.filter((w) => !doubted.has(w)).map((w) => `doubted for nothing: ${w}`),
-      ...firstTries.filter((w) => !still.includes(w) && !(shown.saving && last === w)).map((w) => `on its way, but not shown: ${w}`),
-      ...still.filter((w) => !firstTries.includes(w)).map((w) => `not on its way, but shown as saving: ${w}`),
-      ...shown.notices
-        .filter(({ text, dismiss }) => dismiss && text.includes('may have been saved: ') && sending.has(WORDS.exec(text)![0]))
-        .map(({ text }) => `can be dismissed while it is sent: ${text}`),
-      ...[...this.kept]
-        .filter(([address, words]) => !shown.notices.some((n) => n.opens === address && n.text.includes(words)))
-        .map(([, words]) => `an unsaved add is gone: ${words}`),
-    ];
-  }
-}
-
-interface ShownNotice {
-  text: string;
+interface ModelForm {
+  address: string;
   row: string;
-  /** Whether it can be dismissed now. */
-  dismiss: boolean;
-  /** The address of the form it leads back to. */
-  opens: string | null;
+  /** The try its saves are, once there was one. */
+  its: ModelTry | null;
+  /** For an Unsaved Entry, its values as this form knows them. */
+  seen: string | null;
+  state: 'typing' | 'saving' | 'matching' | 'failed' | 'changed' | 'gone';
+  /** The words last sent. */
+  sent: string;
+  /** Whether they were in doubt when their answer came: another page may dismiss that. */
+  doubted: boolean;
 }
+
+/** What one page shows that the others don't. */
+class ModelPage {
+  form: ModelForm | null = null;
+  /** Edits whose form was left while saving. */
+  left: ModelForm[] = [];
+  /** What it was told of saves that ended: S or ≠, with the words. */
+  told: { row: string; code: 'S' | '≠'; words: string }[] = [];
+}
+
+/**
+ * What the pages ought to say, worked out from the requests, the answers and the taps alone.
+ * The tries are common to all pages.
+ */
+class Expected {
+  tries: ModelTry[] = [];
+  readonly pages = [new ModelPage(), new ModelPage()];
+  /** How often a form was found open on an entry that the other page had seen to. */
+  gone = 0;
+
+  /** How a page speaks of a try. */
+  code(t: ModelTry): Code {
+    if (t.unknown) return 'M';
+    if (t.from !== null) return 'W';
+    if (t.matching) return '=';
+    return this.tries.some((o) => o !== t && o.words === t.words && (o.unknown || o.from !== null)) ? 'F' : 'N';
+  }
+
+  /** The notices of a page, then what its form says. */
+  says(at: number): string[] {
+    const { form, told } = this.pages[at]!;
+    const byForm = (t: ModelTry) =>
+      form !== null && form.its === t && (form.state === 'saving' ? !t.unknown : ['matching', 'failed'].includes(form.state));
+    const notices = [
+      ...told.map(({ row, code, words }) => `${row}${code} ${words}`),
+      ...this.tries.filter((t) => !byForm(t)).map((t) => `${t.row}${this.code(t)} ${t.words}`),
+    ].sort();
+    return [...notices, `form: ${form === null ? 'none' : this.#ofForm(form)}`];
+  }
+
+  #ofForm(form: ModelForm): string {
+    switch (form.state) {
+      case 'typing':
+        return 'nothing';
+      case 'saving':
+        return 'W';
+      case 'matching':
+        return '=';
+      case 'changed':
+        return '≠';
+      case 'gone':
+        return 'G';
+      case 'failed': {
+        if (form.its !== null && this.tries.includes(form.its)) return this.code(form.its);
+        return this.code({ words: form.sent, row: form.row, entry: false, from: null, unknown: form.doubted, matching: false, version: 0 });
+      }
+    }
+  }
+
+  open(at: number, address: string, unsaved: ModelTry | null = null): void {
+    const page = this.pages[at]!;
+    this.leave(at);
+    page.told = page.told.filter(({ code }) => code !== 'S');
+    const again = page.left.find((f) => f.address === address);
+    page.left = page.left.filter((f) => f !== again);
+    const row = /^#edit-\w+-(\d+)$/.exec(address)?.[1] ?? 'a';
+    page.form = again ?? { address, row, its: unsaved, seen: unsaved?.words ?? null, state: 'typing', sent: '', doubted: false };
+  }
+
+  leave(at: number): void {
+    const page = this.pages[at]!;
+    if (page.form?.state === 'saving' && page.form.row !== 'a') page.left.push(page.form);
+    page.form = null;
+  }
+
+  typed(at: number): void {
+    const { form } = this.pages[at]!;
+    if (form?.state === 'matching') form.state = 'typing';
+  }
+
+  /** The app is closed and opened again: the answers on their way to it are lost. */
+  reopen(at: number): void {
+    this.pages[at] = new ModelPage();
+    for (const t of this.tries) if (t.from === at) this.#change(t, { from: null, unknown: true });
+    this.#follow();
+  }
+
+  drop(t: ModelTry): void {
+    this.tries = this.tries.filter((o) => o !== t);
+    this.#follow();
+  }
+
+  /** Sends what a form holds (`form`), or an Unsaved Entry again. Gives what to do with the answer. */
+  send(at: number, words: string, addAnyway: boolean, by: { form: ModelForm } | { entry: ModelTry }): (kind: string | undefined, status: number) => void {
+    const page = this.pages[at]!;
+    const form = 'form' in by ? by.form : null;
+    const row = form?.row ?? 'a';
+    const was = form === null ? (by as { entry: ModelTry }).entry : form.its !== null && this.tries.includes(form.its) ? form.its : null;
+    // The same edit from an earlier form, or the same values given up, become this try.
+    const earlier = this.tries.filter((t) => t !== was && !t.entry && t.from === null && t.row === row && t.words === words);
+    const known = was !== null || earlier.length > 0;
+    this.tries = this.tries.filter((t) => !earlier.includes(t));
+    if (was !== null && was.unknown && was.words !== words) {
+      // The values it had may be in the sheet, whatever becomes of the new ones.
+      this.tries.push({ ...was, entry: false, matching: false, version: 0 });
+      was.unknown = false;
+    }
+    const its = was ?? { words, row, entry: row === 'a', from: null, unknown: false, matching: false, version: 0 };
+    if (was === null) this.tries.push(its);
+    this.#change(its, { words, from: at, matching: false, unknown: its.unknown || earlier.some((t) => t.unknown) });
+    if (form !== null) Object.assign(form, { its, sent: words, state: 'saving', seen: row === 'a' ? words : null });
+    // Only a doubt that stood when this was sent is older than its search of the sheet.
+    const doubts = this.tries.filter((t) => t !== its && t.words === words && t.unknown).map((t) => ({ t, version: t.version }));
+    this.#follow();
+
+    return (kind, status) => {
+      const onScreen = form !== null && page.form === form;
+      page.left = page.left.filter((f) => f !== form);
+      const stillSo = doubts.filter(({ t, version }) => this.tries.includes(t) && t.version === version).map(({ t }) => t);
+      const gone = (t: ModelTry) => {
+        this.tries = this.tries.filter((o) => o !== t);
+      };
+      if (kind === 'added' || kind === 'edited') {
+        gone(its);
+        page.told.push({ row, code: 'S', words });
+        if (onScreen) page.form = null;
+        // The whole sheet was searched, and held none of them. An edit that one was has not been told of.
+        if (kind === 'added' && !addAnyway) {
+          for (const t of stillSo) {
+            if (t.row === 'a' && !t.entry) gone(t);
+            else this.#change(t, { unknown: false });
+          }
+        }
+      } else if (kind === 'matching') {
+        this.#change(its, { from: null, unknown: false, matching: true });
+        if (form !== null) form.state = 'matching';
+        // The player sees every such row, so an edit needs no more words. An entry may still be one of them.
+        for (const t of stillSo) if (!t.entry && t.from === null) gone(t);
+      } else if (kind === 'changed') {
+        this.#change(its, { from: null });
+        if (!its.unknown) gone(its);
+        form!.state = 'changed';
+        if (!onScreen) page.told.push({ row, code: '≠', words });
+      } else {
+        this.#change(its, { from: null, unknown: its.unknown || kind === 'outcome-unknown' || status === 502 });
+        if (form !== null && row !== 'a') {
+          form.state = 'failed';
+          form.doubted = its.unknown;
+          if (onScreen && !its.unknown && !known) {
+            gone(its); // its form says it
+            form.its = null;
+          }
+        } else if (onScreen) page.form = null; // the first screen says it
+      }
+      this.#follow();
+    };
+  }
+
+  #change(t: ModelTry, to: Partial<ModelTry>): void {
+    Object.assign(t, to, { version: t.version + 1 });
+  }
+
+  /** A form on an Unsaved Entry that another page has seen to can only be left. */
+  #follow(): void {
+    for (const { form } of this.pages) {
+      if (form === null || form.seen === null || form.state === 'saving') continue;
+      const t = this.tries.find((o) => o === form.its);
+      if (t === undefined || t.from !== null || t.words !== form.seen) {
+        this.gone += Number(form.state !== 'gone');
+        form.state = 'gone';
+      }
+    }
+  }
+}
+
 interface Shown {
   address: string;
-  notices: ShownNotice[];
+  notices: {
+    text: string;
+    row: string;
+    /** Whether it is an Unsaved Entry's. */
+    entry: boolean;
+    /** Those that are enabled. */
+    buttons: string[];
+  }[];
   /** What the open form says of its last try. */
   outcome: string;
   /** Whether the open form is saving. */
@@ -449,42 +581,57 @@ interface Shown {
   typed: string[];
   /** The addresses the list on screen leads to. */
   rows: string[];
+  /** Whether the last load failed, so that the lists may be missing. */
+  loadFailed: boolean;
 }
 
 const look = (page: Page): Promise<Shown> =>
   page.evaluate(() => {
     const text = (el: Element | null) => (el?.textContent ?? '').replace(/\s+/g, ' ').trim();
-    const all = <T extends Element>(selector: string) => [...document.querySelectorAll<T>(selector)];
+    const all = <T extends Element>(selector: string, within: ParentNode = document) => [...within.querySelectorAll<T>(selector)];
     const buttons = all<HTMLButtonElement>('entry-form .actions button');
     return {
       address: document.querySelector('entry-form') ? location.hash : '',
       notices: all<HTMLElement>('.notice').map((el) => ({
         text: text(el),
-        row: el.dataset.row ?? 'add',
-        dismiss: el.querySelector('button:enabled') !== null,
-        opens: el.querySelector('a')?.getAttribute('href') ?? null,
+        row: el.dataset.row === 'add' ? 'a' : el.dataset.row!,
+        entry: el.closest('section') !== null,
+        buttons: all<HTMLButtonElement>('button', el).filter((b) => !b.disabled).map(text),
       })),
       outcome: text(document.querySelector('entry-form .outcome')),
       saving: buttons.some((b) => text(b) === 'Saving…'),
       buttons: buttons.filter((b) => !b.disabled).map(text),
       typed: all<HTMLInputElement>('typed-field input').map((el) => el.value),
       rows: all('td a').map((a) => a.getAttribute('href')!),
+      loadFailed: document.querySelector('.load-error button:enabled') !== null,
     };
   });
 
+const codeOf = (text: string): Code | undefined => CODES[Object.keys(CODES).find((words) => text.startsWith(words)) ?? ''];
+
+/** What a page says, in the letters above. */
+function says({ address, notices, outcome, saving }: Shown): string[] {
+  const said = notices.map(({ row, text }) => {
+    expect(text.includes('(edit)'), text).toBe(row !== 'a');
+    return `${row}${codeOf(text) ?? `? ${text}`} ${WORDS.exec(text)?.[0]}`;
+  });
+  const form = address === '' ? 'none' : saving ? 'W' : outcome === '' ? 'nothing' : (codeOf(outcome) ?? `? ${outcome}`);
+  return [...said.sort(), `form: ${form}`];
+}
+
 /** Clicks by script, which is far faster than a tap and enough here, and lets the page follow. */
-const click = (page: Page, selector: string, text = ''): Promise<void> =>
+const click = (page: Page, selector: string, text = '', nth = 0): Promise<void> =>
   page.evaluate(
-    async ([selector, text]) => {
-      const found = [...document.querySelectorAll<HTMLElement>(selector!)].find((el) => el.textContent!.includes(text!));
+    async ([selector, text, nth]) => {
+      const found = [...document.querySelectorAll<HTMLElement>(selector)].filter((el) => el.textContent!.includes(text))[nth];
       if (found === undefined) throw new Error(`nothing to click: ${selector} ${text}`);
       found.click();
       const atRest = () =>
-        /^#(add|edit)-/.test(location.hash) === (document.querySelector('entry-form') !== null);
+        /^#(add|edit|unsaved)-/.test(location.hash) === (document.querySelector('entry-form') !== null);
       do await new Promise((resolve) => setTimeout(resolve, 5));
       while (!atRest());
     },
-    [selector, text],
+    [selector, text, nth] as const,
   );
 
 /** Types values that an add and an edit share, so that they can be about the same entry. */
@@ -503,41 +650,82 @@ const typeShared = (page: Page, first: boolean): Promise<void> =>
     radios[isSession ? 1 : 0]!.click();
   }, first);
 
+/** Forgets everything the app keeps on the phone, and leaves both pages closed. */
+async function clearPhone(pages: Page[]): Promise<void> {
+  const [first, ...others] = pages;
+  for (const other of others) await other.goto('about:blank');
+  await first!.goto('/');
+  await first!.evaluate(
+    () =>
+      new Promise<void>((resolve, reject) => {
+        const asked = indexedDB.deleteDatabase('poker-logger');
+        asked.onsuccess = () => resolve();
+        asked.onerror = () => reject(asked.error);
+      }),
+  );
+  await first!.goto('about:blank');
+}
+
+async function openTwice(page: Page): Promise<[Page, Page]> {
+  const other = await page.context().newPage();
+  await other.clock.setFixedTime(new Date('2026-12-26T19:00:00Z'));
+  return [page, other];
+}
+
 const SHEET = {
   sessions: [['2026-01-10', 4, 200], ['2026-03-10', 5, 100]],
   transfers: [['2026-01-01', 1000]],
 } as const;
 
 test('Whatever the player does, the page says what may have been saved, and only that', async ({ page, app }) => {
-  test.setTimeout(60_000);
+  test.setTimeout(180_000);
   const seed = Number(process.env.DOUBTS_SEED ?? 8);
   const sequences = Number(process.env.DOUBTS_SEQUENCES ?? 100);
   const random = randomFrom(seed);
   const pick = <T>(all: readonly T[]): T => all[Math.floor(random() * all.length)]!;
-  const seen = { doubts: 0, settled: 0, 'an add with an edit undecided': 0, 'on their way': 0, 'late together': 0, 'transfers in doubt': 0, kept: 0, dismissed: 0 };
+  const seen = {
+    doubts: 0, settled: 0, 'an add with an edit undecided': 0, 'on their way': 0, 'late together': 0, 'transfers in doubt': 0,
+    kept: 0, 'kept with equal values': 0, dismissed: 0, discarded: 0, 'sent again': 0, 'opened again': 0, 'lost with its page': 0,
+    'seen to by the other page': 0, 'a failed edit once more "Not saved"': 0,
+  };
+  const pages = await openTwice(page);
 
   /** A failure asked of the fake that no save has met yet: one that ends in a question doesn't. */
   let failureWaits = false;
 
-  for (let sequence = 0; sequence < sequences; sequence += 1) {
+  /** The cases that have come up too seldom for the test to mean anything. */
+  const tooSeldom = () =>
+    Object.entries(seen).filter(([what, times]) => times <= (what.startsWith('a failed') || what.startsWith('seen') ? 2 : 10));
+
+  // Which steps there are to pick from depends on what has loaded by then, so how often a rare
+  // case comes up isn't fixed by the seed: it goes on for longer when one hasn't.
+  for (let sequence = 0; sequence < sequences || (tooSeldom().length > 0 && sequence < 2 * sequences); sequence += 1) {
     app.answerNormally();
+    await clearPhone(pages);
     for (const tab of ['sessions', 'transfers'] as const) {
       app.sheet.rows(tab).forEach((_, i) => app.sheet.changeRow(tab, i + 2, SHEET[tab][i] ?? [null, null, null]));
     }
-    await page.goto('about:blank');
     const expected = new Expected();
     // Mostly one kind and one row, so that adds and edits keep meeting on the same values.
     const kind = pick(['session', 'transfer']);
     const other = kind === 'session' ? 'transfer' : 'session';
-    await page.goto(`/#${kind}s`);
-    await expect(page.locator('td a').first()).toBeVisible();
+    const list = kind === 'session' ? 'Sessions' : 'Transfers';
+    const openApp = async (it: Page) => {
+      await it.goto(`/#${kind}s`);
+      await expect(it.locator('td a').first()).toBeVisible();
+    };
+    for (const it of pages) await openApp(it);
     const steps: string[] = [];
     let unanswered = 0;
-    /** The answers held back: each lets its save answer, and waits until the page has it. */
-    const late = new Set<() => Promise<void>>();
+    /** The answers held back, with the page each is for: each lets its save answer, and waits until the page has it. */
+    const late = new Map<() => Promise<void>, number>();
 
-    const save = async (name: string) => {
-      const how = pick(['ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'did-not-happen', 'did-not-happen', 'unknown-and-written', 'unknown-and-written',
+    /** Taps what sends a save, and has it answered now, later or never. */
+    const save = async (at: number, tap: () => Promise<void>, addAnyway: boolean, by: Parameters<Expected['send']>[3]) => {
+      // An edit that fails for certain while another try is undecided is rare, and matters.
+      const isEdit = 'form' in by && by.form.row !== 'a';
+      const undecided = expected.tries.some((t) => t.unknown || t.from !== null);
+      const how = isEdit && undecided && random() < 0.5 ? 'did-not-happen' : pick(['ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'did-not-happen', 'did-not-happen', 'unknown-and-written', 'unknown-and-written',
         'unknown-and-written', 'unknown-and-not-written', 'unknown-and-not-written', '403', '502', 'no answer'] as const);
       const never = how === 'no answer' && unanswered < 2; // Chromium has six connections to a server
       const isLate = !never && late.size < 2 && random() < 0.7;
@@ -552,154 +740,255 @@ test('Whatever the player does, the page says what may have been saved, and only
       }
       steps.push(`  ${how}${isLate ? ', late' : ''}`);
       const before = app.requests.length;
-      const requested = page.waitForRequest((r) => r.method() !== 'GET');
-      await click(page, 'entry-form .actions button', name);
-      const request = await requested;
-      const write = sentBy(request);
-      const meets = expected.tries.some((t) => t.words === write.words && t.row !== 'add');
-      seen['an add with an edit undecided'] += Number(write.row === 'add' && meets);
-      const answered = expected.sent(write);
+      const requested = pages[at]!.waitForRequest((r) => r.method() !== 'GET', { timeout: 5000 });
+      await tap();
+      const request = await requested.catch(() => {
+        throw new Error(`seed ${seed}, sequence ${sequence}: nothing was sent after ${steps.join(', ')}`);
+      });
+      const words = sentBy(request);
+      const isAdd = !('form' in by) || by.form.row === 'a';
+      seen['an add with an edit undecided'] += Number(isAdd && expected.tries.some((t) => t.words === words && t.row !== 'a'));
+      const answered = expected.send(at, words, addAnyway, by);
       await expect.poll(() => app.requests.slice(before).some(isWrite), { intervals: [2, 5] }).toBe(true);
       if (isLate) await expect.poll(() => held.length, { intervals: [2, 5] }).toBe(1);
 
       const finish = async () => {
         late.delete(finish);
-        const onScreen = (await look(page)).address === write.address;
         held[0]?.release();
         const response = (await request.response())!;
         const body = await response.json().catch(() => ({}));
         if (response.status() === 500) failureWaits = false;
-        answered(body.kind, response.status(), onScreen);
-        const stillSaving = async () => {
-          const shown = await look(page);
-          return shown.address === write.address && shown.saving;
-        };
-        await expect.poll(stillSaving, { intervals: [2, 5] }).toBe(false);
+        answered(body.kind, response.status());
       };
       if (never) unanswered += 1;
-      else if (isLate) late.add(finish);
+      else if (isLate) late.set(finish, at);
       else await finish();
       app.answerNormally();
     };
 
+    const check = async () => {
+      for (const at of [0, 1]) {
+        await expect
+          .poll(async () => says(await look(pages[at]!)), {
+            message: `seed ${seed}, sequence ${sequence}, page ${at}: ${steps.join(', ')}`,
+            intervals: [2, 5, 10, 20, 50],
+            timeout: 3000,
+          })
+          .toEqual(expected.says(at));
+      }
+    };
+
     for (let step = 0; step < 28; step += 1) {
-      const shown = await look(page);
+      /** What says "Didn't go through" of an edit, in a notice or in the open form of either page. */
+      const overshadowed = [0, 1].flatMap((at) => {
+        const { form } = expected.pages[at]!;
+        const said = expected.says(at);
+        return [
+          ...expected.tries.filter((t) => t.row !== 'a' && expected.code(t) === 'F').map((t) => t.words),
+          ...(form !== null && said.at(-1) === 'form: F' ? [form.sent] : []),
+        ];
+      });
+      // Mostly in one page, so that things come to something there. A form that says it stays
+      // open, and the other page sees to what makes it say so.
+      const at = random() < (expected.says(0).at(-1) === 'form: F' ? 0.15 : 0.75) ? 0 : 1;
+      const it = pages[at]!;
+      const shown = await look(it);
+      const { form } = expected.pages[at]!;
       const does: [string, () => Promise<unknown>][] = [];
       const can = (name: string, times: number, act: () => Promise<unknown>) => {
         for (let i = 0; i < times; i += 1) does.push([name, act]);
       };
       const goTo = (address: string, selector: string) => async () => {
-        await click(page, `${selector}[href="${address}"]`);
-        const kept = expected.kept.get(address);
-        if (kept === undefined) return;
-        const [first] = (await look(page)).typed;
-        expect(kept, `${steps.join(', ')}: what was typed`).toContain(address === '#add-session' ? `${first} hours` : `$${first}`);
-        expected.kept.delete(address);
+        await click(it, `${selector}[href="${address}"]`);
+        expected.open(at, address);
       };
 
+      /** Whether a failed edit can't say "Not saved" because of this entry. */
+      const overshadows = (entry: ModelTry) => entry.unknown && overshadowed.includes(entry.words);
       // Heads for where rules meet: an add while an edit is undecided, an answer while the form asks.
-      const undecidedEdit = expected.tries.some((t) => t.row !== 'add');
+      const undecidedEdit = expected.tries.some((t) => t.row !== 'a');
       const asking = shown.buttons.includes('Save anyway');
-      if (shown.address === '') {
-        can(`open add ${kind}`, undecidedEdit ? 30 : 4, goTo(`#add-${kind}`, '.add-links a'));
+      if (form === null) {
+        can(`open add ${kind}`, undecidedEdit ? 24 : 4, goTo(`#add-${kind}`, '.add-links a'));
         can(`open add ${other}`, 1, goTo(`#add-${other}`, '.add-links a'));
         for (const address of shown.rows.filter((r) => /-[23]$/.test(r))) {
           can(`open ${address}`, address.endsWith('2') ? 8 : 1, goTo(address, 'td a'));
         }
-        const list = kind === 'session' ? 'Sessions' : 'Transfers';
-        if (!shown.rows.some((r) => r.includes(kind))) can(list, 6, () => click(page, 'nav a', list));
+        if (!shown.rows.some((r) => r.includes(kind))) can(list, 6, () => click(it, 'nav a', list));
+        if (shown.loadFailed) can('try again', 8, () => click(it, '.load-error button'));
+
+        // The entries, on screen in the order they were first sent.
+        const cards = shown.notices.filter((n) => n.entry);
+        const entries = expected.tries.filter((t) => t.entry);
+        cards.forEach((card, nth) => {
+          const entry = entries[nth]!;
+          const matters = overshadows(entry) || expected.pages[1 - at]!.form?.its === entry ? 6 : 1;
+          const tap = (name: string) => () => click(it, `section .notice:nth-of-type(${nth + 1}) button`, name);
+          for (const name of ['Retry', 'Save anyway']) {
+            if (!card.buttons.includes(name)) continue;
+            can(`${name} ${entry.words}`, 6 * matters, async () => {
+              seen['sent again'] += 1;
+              await save(at, tap(name), name === 'Save anyway', { entry });
+            });
+          }
+          if (card.buttons.includes('Edit')) {
+            can(`edit ${entry.words}`, 3, async () => {
+              await tap('Edit')();
+              expected.open(at, 'an Unsaved Entry', entry);
+              const [first] = (await look(it)).typed;
+              expect(entry.words, 'what was typed').toContain(entry.words.includes('hours') ? `${first} hours` : `$${first}`);
+            });
+          }
+          if (card.buttons.includes('Discard')) {
+            can(`discard ${entry.words}`, 5 * matters, async () => {
+              await tap('Discard')();
+              await tap('Yes, discard it')();
+              expected.drop(entry);
+              seen.discarded += 1;
+            });
+          }
+        });
       } else {
-        if (!shown.saving && !shown.buttons.includes('Back to the list')) {
-          for (const first of [true, false]) can(first ? 'type' : 'type other values', first ? 6 : 1, () => typeShared(page, first));
+        if (!shown.saving && !shown.buttons.some((b) => b.startsWith('Back'))) {
+          for (const first of [true, false]) {
+            can(first ? 'type' : 'type other values', first ? 6 : 1, async () => {
+              await typeShared(it, first);
+              expected.typed(at);
+            });
+          }
         }
         for (const name of ['Save', 'Save anyway']) {
           const shared = ['150', '300', '400'].includes(shown.typed.at(-1)!);
-          if (!shown.typed.includes('') && shown.buttons.includes(name)) can(name, shared ? 16 : 1, () => save(name));
+          if (!shown.typed.includes('') && shown.buttons.includes(name)) {
+            const tap = () => click(it, 'entry-form .actions button', name);
+            can(name, shared ? 16 : 1, () => save(at, tap, name === 'Save anyway', { form }));
+          }
         }
-        const leave = shown.buttons.find((b) => ['Cancel', 'Close', 'Don’t save', 'Back to the list'].includes(b));
-        if (leave !== undefined) can(leave, shown.saving ? 6 : 2, () => click(page, 'entry-form .actions button', leave));
-        can('leave for the list', 1, () => click(page, 'nav a', kind === 'session' ? 'Sessions' : 'Transfers'));
+        const leave = shown.buttons.find((b) => ['Cancel', 'Close', 'Don’t save', 'Back to the list', 'Back'].includes(b));
+        if (leave !== undefined) {
+          can(leave, shown.saving ? 6 : 2, async () => {
+            await click(it, 'entry-form .actions button', leave);
+            expected.leave(at);
+            if (leave === 'Don’t save') expected.drop(form.its!);
+          });
+        }
+        can('leave for the list', 1, async () => {
+          await click(it, 'nav a', list);
+          expected.leave(at);
+        });
       }
-      for (const finish of late) can('a late answer comes', asking ? 30 : 1, finish);
-      const dismissable = shown.notices.filter((n) => n.dismiss);
-      if (dismissable.length > 0 && random() < 0.3) {
-        const chosen = pick(dismissable);
-        can('dismiss a notice', 3, async () => {
-          await page.evaluate(
-            (at) => document.querySelectorAll('.notice')[at]!.querySelector('button')!.click(),
-            shown.notices.indexOf(chosen),
-          );
-          expected.dismissed(chosen);
+      for (const [finish] of late) can('a late answer comes', asking || overshadowed.length > 0 ? 30 : 1, finish);
+      const others = shown.notices.filter((n) => !n.entry && n.buttons.includes('Dismiss'));
+      if (others.length > 0 && random() < 0.3) {
+        const chosen = pick(others);
+        const words = WORDS.exec(chosen.text)![0];
+        can('dismiss a notice', 5, async () => {
+          await click(it, '.notice:not(section .notice) button:enabled', 'Dismiss', others.indexOf(chosen));
+          const { told } = expected.pages[at]!;
+          const notice = told.find((n) => `${n.row}${n.code} ${n.words}` === `${chosen.row}${codeOf(chosen.text)} ${words}`);
+          if (notice !== undefined) told.splice(told.indexOf(notice), 1);
+          else expected.drop(expected.tries.find((t) => !t.entry && t.row === chosen.row && t.words === words && expected.code(t) === codeOf(chosen.text))!);
           seen.dismissed += 1;
         });
       }
       if (random() < 0.15) {
         can('change a row in the sheet', 2, async () => app.sheet.changeRow('sessions', 3, ['2026-03-10', pick([5, 6, 7]), 100]));
       }
+      if (random() < 0.15) {
+        can('close the app and open it again', 3, async () => {
+          seen['lost with its page'] += Number(expected.tries.some((t) => t.from === at));
+          for (const [finish, of] of late) if (of === at) late.delete(finish);
+          failureWaits = false; // it may have been met by a save whose answer is lost now
+          await it.goto('about:blank');
+          await openApp(it);
+          expected.reopen(at);
+          seen['opened again'] += 1;
+        });
+      }
 
       const doubts = () => expected.tries.filter((t) => t.unknown);
+      const saidBefore = [0, 1].map((at) => expected.says(at));
       const doubtsBefore = doubts().length;
       const [name, act] = pick(does);
-      steps.push(name);
+      steps.push(`${at === 0 ? '' : 'other page: '}${name}`);
       await act();
+      const entries = expected.tries.filter((t) => t.entry).map((t) => t.words);
       seen.settled += Number(doubts().length < doubtsBefore);
       seen.doubts += Number(doubts().length > 0);
       seen['transfers in doubt'] += Number(doubts().some((t) => !t.words.includes('hours')));
-      seen['on their way'] += Number(expected.tries.some((t) => t.sending));
+      seen['on their way'] += Number(expected.tries.some((t) => t.from !== null));
       seen['late together'] += Number(late.size > 1);
-      seen.kept += Number(expected.kept.size > 0);
-      await expect
-        .poll(async () => expected.faults(await look(page)), {
-          message: `seed ${seed}, sequence ${sequence}: ${steps.join(', ')}`,
-          intervals: [2, 5, 10, 20, 50],
-          timeout: 1500,
-        })
-        .toEqual([]);
+      seen.kept += Number(entries.length > 0);
+      seen['kept with equal values'] += Number(new Set(entries).size < entries.length);
+      seen['a failed edit once more "Not saved"'] += Number(
+        // In a notice about a row, or in a form: only an edit's stays open.
+        saidBefore.some((said, at) => said.some((line) => /^(\d+|form: )F/.test(line) && expected.says(at).includes(line.replace('F', 'N')))),
+      );
+      await check();
     }
-    for (const finish of late) await finish(); // each takes itself off
+    for (const [finish] of late) await finish(); // each takes itself off
+    await check();
+    seen['seen to by the other page'] += expected.gone;
   }
+  if (process.env.DOUBTS_SEED) console.log(seen);
   // The sequences reached what they are for.
-  for (const [what, times] of Object.entries(seen)) expect(times, what).toBeGreaterThan(10);
+  expect(tooSeldom()).toEqual([]);
 });
 
 type Form = 'add' | 'edit 2' | 'edit 3';
 
 /**
  * How the first try ends (down) and the second (across), and what the page then says. By
- * row, `a` for the add: M may have been saved, N not saved, S saved, W still saving. Last,
- * what the open form says: also = already there, ≠ nothing written now, - nothing.
+ * row, `a` for the add, each notice's letter as in Code; last, what the open form says of its
+ * own try, - for nothing. An add that isn't saved closes its form, and is said by the first screen.
  */
 const PAIRS: { one: Form; other: Form; table: string }[] = [
   { one: 'edit 2', other: 'add', table: `
-                    | saved   | saved anyway | matching | failed | lost | on its way
-    lost            | aS -    | aS -         | =        | 2M M   | 2M M | 2M W
-    lost on screen  | aS -    | aS -         | =        | M      | M    | 2M W
-    on its way again| 2W aS - | 2M aS -      | 2M =     | M      | M    | 2M W
-    on its way      | 2W aS - | 2W aS -      | 2W =     | 2W N   | 2W M | W
-    failed          | 2N aS - | 2N aS -      | 2N =     | 2N N   | 2M M | 2N W
-    failed again    | aS -    | aS -         | =        | 2M M   | 2M M | 2M W` },
+                    | saved   | saved anyway | matching | failed  | lost    | on its way
+    lost            | 2N aS - | aS -         | =        | 2M aF - | 2M aM - | 2M W
+    lost on screen  | 2N aS - | aS -         | =        | 2M aF - | 2M aM - | 2M W
+    on its way again| 2W aS - | 2M aS -      | 2M =     | 2M aF - | 2M aM - | 2M W
+    on its way      | 2W aS - | 2W aS -      | 2W =     | 2W aF - | 2W aM - | 2W W
+    failed          | 2N aS - | 2N aS -      | 2N =     | 2N aN - | 2F aM - | 2F W
+    failed again    | 2N aS - | aS -         | =        | 2M aF - | 2M aM - | 2M W` },
   { one: 'edit 2', other: 'edit 3', table: `
                     | saved   | changed | failed | lost | on its way
-    lost            | 2M 3S - | 2M ≠    | 2M M   | 2M M | 2M W
-    lost on screen  | 2M 3S - | 2M ≠    | M      | M    | 2M W
-    on its way again| 2M 3S - | 2M ≠    | M      | M    | 2M W
-    on its way      | 2W 3S - | 2W ≠    | 2W N   | 2W M | W
-    failed          | 2N 3S - | 2N ≠    | 2N N   | 2M M | 2N W
-    failed again    | 2M 3S - | 2M ≠    | 2M M   | 2M M | 2M W` },
+    lost            | 2M 3S - | 2M ≠    | 2M F   | 2M M | 2M W
+    lost on screen  | 2M 3S - | 2M ≠    | 2M F   | 2M M | 2M W
+    on its way again| 2M 3S - | 2M ≠    | 2M F   | 2M M | 2M W
+    on its way      | 2W 3S - | 2W ≠    | 2W F   | 2W M | 2W W
+    failed          | 2N 3S - | 2N ≠    | 2N N   | 2F M | 2F W
+    failed again    | 2M 3S - | 2M ≠    | 2M F   | 2M M | 2M W` },
   { one: 'add', other: 'edit 2', table: `
                     | saved   | changed | failed | lost | on its way
-    lost            | 2S aM - | aM ≠    | aM M   | aM M | aM W
-    lost on screen  | 2S aM - | aM ≠    | M      | M    | aM W
-    on its way again| 2S aM - | aM ≠    | M      | M    | aM W
-    on its way      | 2S aW - | aW ≠    | aW N   | aW M | W
-    failed          | 2S aN - | aN ≠    | aN N   | aM M | aN W
-    failed again    | 2S aM - | aM ≠    | aM M   | aM M | aM W` },
+    lost            | 2S aM - | aM ≠    | aM F   | aM M | aM W
+    lost on screen  | 2S aM - | aM ≠    | aM F   | aM M | aM W
+    on its way again| 2S aM - | aM ≠    | aM F   | aM M | aM W
+    on its way      | 2S aW - | aW ≠    | aW F   | aW M | aW W
+    failed          | 2S aN - | aN ≠    | aN N   | aF M | aF W
+    failed again    | 2S aM - | aM ≠    | aM F   | aM M | aM W` },
 ];
 
+/**
+ * What another page of the app says where the first says `cell`: the same of every try, but
+ * nothing of what the first was told of saves that ended, and the open form's try as a notice.
+ * Once the first page has closed, what was on its way from there may have been saved.
+ */
+function elsewhere(cell: string, other: Form, closed: boolean): string {
+  const notices = cell.split(' ');
+  const form = notices.pop()!;
+  const row = other === 'add' ? 'a' : other.at(-1);
+  const all = notices.filter((n) => !n.endsWith('S'));
+  if (['M', 'W', '='].includes(form)) all.push(`${row}${form}`);
+  return [...all.map((n) => (closed ? n.replace('W', 'M') : n)).sort(), '-'].join(' ');
+}
+
 test('What the page says of one try, whatever becomes of another of the same values', async ({ page, app }) => {
-  test.setTimeout(120_000);
+  test.setTimeout(180_000);
   type End = 'lost' | 'lost on screen' | 'on its way again' | 'on its way' | 'failed' | 'failed again' | 'saved' | 'saved anyway' | 'matching' | 'changed';
   const X = ['2026-12-26', 300] as const;
+  const pages = await openTwice(page);
+  const [, otherPage] = pages;
 
   const open = async (form: Form) => {
     if (form === 'add') await click(page, '.add-links a', 'Add Transfer');
@@ -707,6 +996,10 @@ test('What the page says of one try, whatever becomes of another of the same val
     await typeShared(page, true);
   };
   const press = (name: string) => click(page, 'entry-form .actions button', name);
+  /** Sends the first try again: from its form, or from the first screen for an add, whose form has closed. */
+  const again = async (one: Form) => {
+    if (one === 'add') await click(page, 'section .notice button', 'Edit');
+  };
   /** Saves and waits until the answer is in. */
   const save = async (name: string, fail?: 'did-not-happen' | 'unknown-and-not-written') => {
     if (fail !== undefined) app.sheet.failNext(fail, 'write');
@@ -728,17 +1021,21 @@ test('What the page says of one try, whatever becomes of another of the same val
     await expect.poll(() => held.length, { intervals: [2, 5] }).toBe(1);
     app.answerNormally();
     await press('Close');
+    const answered = page.waitForResponse((r) => r.request().method() !== 'GET');
     held[0]!.release();
-    await expect.poll(async () => (await look(page)).notices.some((n) => n.text.includes('Still saving')), { intervals: [2, 5] }).toBe(false);
+    await answered;
+    // No longer on its way: it can be seen to.
+    await expect.poll(async () => (await look(page)).notices.some((n) => n.buttons.length > 0), { intervals: [2, 5] }).toBe(true);
   };
-  const first: Partial<Record<End, () => Promise<void>>> = {
+  const first: Partial<Record<End, (form: Form) => Promise<void>>> = {
     lost: () => saveAndLeave('unknown-and-not-written'),
-    'lost on screen': async () => {
+    'lost on screen': async (form) => {
       await save('Save', 'unknown-and-not-written');
-      await press('Cancel');
+      if (form !== 'add') await press('Cancel');
     },
-    'on its way again': async () => {
+    'on its way again': async (form) => {
       await save('Save', 'unknown-and-not-written');
+      await again(form);
       await saveUnanswered();
       await press('Close');
     },
@@ -747,8 +1044,9 @@ test('What the page says of one try, whatever becomes of another of the same val
       await press('Close');
     },
     failed: () => saveAndLeave('did-not-happen'),
-    'failed again': async () => {
+    'failed again': async (form) => {
       await save('Save', 'unknown-and-not-written');
+      await again(form);
       await saveAndLeave('did-not-happen');
     },
   };
@@ -773,40 +1071,40 @@ test('What the page says of one try, whatever becomes of another of the same val
   };
 
   /** e.g. `2M aS -`: the notices, by row (`a` for the add), then what the open form says. */
-  const CODES: Record<string, string> = {
-    'It may have been saved': 'M', 'Not saved': 'N', Saved: 'S', 'Still saving': 'W',
-    'Your sheet already has this Transfer, so nothing was added now': '=', 'Nothing was written now': '≠', '': '-',
-  };
-  const say = ({ notices, outcome, saving }: Shown): string => {
-    const said = notices.map(({ row, text }) => {
-      expect(text.includes('(edit)'), text).toBe(row !== 'add');
-      return `${row === 'add' ? 'a' : row}${CODES[/^[^:]+/.exec(text)![0]]}`;
-    });
-    return [...said.sort(), saving ? 'W' : CODES[/^[^.:]*/.exec(outcome)![0]]].join(' ');
-  };
+  const inLetters = async (it: Page): Promise<string> =>
+    says(await look(it))
+      .map((said) => (said.startsWith('form: ') ? said.slice(6).replace(/none|nothing/, '-') : said.split(' ')[0]!))
+      .join(' ');
 
   for (const { one, other, table } of PAIRS) {
     const [heads, ...lines] = table.trim().split('\n').map((line) => line.split('|').map((cell) => cell.trim()));
     const ends = heads!.slice(1);
-    const pageSays: string[][] = [];
-    for (const [end] of lines) {
-      const cells = [end!];
-      for (const answer of ends) {
-        app.sheet.rows('transfers').forEach((_, i) => app.sheet.changeRow('transfers', i + 2, [null, null]));
+    for (const [end, ...expected] of lines) {
+      for (const [i, answer] of ends.entries()) {
+        const [cell, name] = [expected[i]!, `${one} ${end}, then ${other} ${answer}`];
+        app.sheet.rows('transfers').forEach((_, row) => app.sheet.changeRow('transfers', row + 2, [null, null]));
         app.sheet.changeRow('transfers', 2, ['2026-01-01', 1000]);
         app.sheet.putRows('transfers', [['2026-01-02', 500]]);
-        await page.goto('about:blank');
-        await page.goto('/#transfers');
-        await expect(page.locator('td a').first()).toBeVisible();
+        await clearPhone(pages);
+        for (const it of pages) {
+          await it.goto('/#transfers');
+          await expect(it.locator('td a').first()).toBeVisible();
+        }
         await open(one);
-        await first[end as End]!();
+        await first[end as End]!(one);
         if (other !== 'add') await click(page, 'nav a', 'Transfers');
         await open(other);
         await second[answer as End]!(other);
-        cells.push(say(await look(page)));
+
+        const intervals = [2, 5, 10, 20, 50];
+        await expect.poll(() => inLetters(page), { message: name, intervals }).toBe(cell);
+        await expect.poll(() => inLetters(otherPage), { message: `${name}, in another page`, intervals }).toBe(elsewhere(cell, other, false));
+        await page.goto('about:blank');
+        await expect.poll(() => inLetters(otherPage), { message: `${name}, once closed`, intervals }).toBe(elsewhere(cell, other, true));
+        await page.goto('/#transfers');
+        await expect(page.locator('td a').first()).toBeVisible();
+        await expect.poll(() => inLetters(page), { message: `${name}, opened again`, intervals }).toBe(elsewhere(cell, other, true));
       }
-      pageSays.push(cells);
     }
-    expect(pageSays, `${one}, then ${other}`).toEqual(lines);
   }
 });

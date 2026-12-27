@@ -42,8 +42,11 @@ const TYPED_RANGE = {
 /** The table's columns: the typed ones, then the formulas, D to I. */
 const TABLE_RANGE = `'${TABS.sessions}'!A:I`;
 const TABLE_COLUMNS = 9;
-/** Row 1 of the Transfers' tab, from A. */
-const TRANSFER_HEADERS = ['Date', 'Amount'];
+/** Row 1 of each tab over the typed columns, from A: the only sign of which column is which. */
+const HEADERS = {
+  sessions: ['Date', 'Duration (hrs)', 'Amount'],
+  transfers: ['Date', 'Amount'],
+} as const satisfies Record<Tab, readonly string[]>;
 
 // The parts of Google's answers used here. Google leaves out whatever is empty or zero.
 interface CellValue {
@@ -83,6 +86,7 @@ export function createGoogleSheet(options: GoogleApiOptions): ResultsSheet {
           ? await readTab(get, tab, TABLE_RANGE, 'properties(sheetId,title),tables(tableId,name,range),data.rowData.values(effectiveValue,userEnteredValue)')
           : await readTab(get, tab, TYPED_RANGE[tab], 'properties(sheetId,title,gridProperties.rowCount),data.rowData.values.effectiveValue');
       const rows = typedRows(tab, found);
+      checkHeaders(tab, rows);
       const matches = addAnyway ? [] : readable(rules, rows).filter((r) => rules.same(r, value));
       if (matches.length > 0) return { matches };
       const last = rows.findLastIndex((cells, i) => i > 0 && !isBlank(cells)) + 1 || 1;
@@ -121,13 +125,14 @@ export function createGoogleSheet(options: GoogleApiOptions): ResultsSheet {
     expected: T,
     to: T,
   ): Promise<EditOutcome<T>> {
-    const { sheetId, now } = await api.reading(async (get) => {
+    const { sheetId, rows, now } = await api.reading(async (get) => {
       // The whole column, not the one row: Google refuses a range past the tab's end.
       const found = await readTab(get, tab, TYPED_RANGE[tab], 'properties(sheetId,title),data.rowData.values.effectiveValue');
-      const rows = readable(rules, typedRows(tab, found));
-      return { sheetId: idOf(found), now: rows.find((r) => r.row === row) ?? null };
+      const rows = typedRows(tab, found);
+      return { sheetId: idOf(found), rows, now: readable(rules, rows).find((r) => r.row === row) ?? null };
     });
     if (now === null || !rules.same(now, expected)) return { kind: 'changed', now };
+    checkHeaders(tab, rows);
     const was = rules.write(expected);
     const requests = googleRow(rules.write(to)).flatMap((cell, column) =>
       rules.write(to)[column] === was[column] ? [] : [writeCells(sheetId, row, [cell], column)],
@@ -249,6 +254,16 @@ function smoothingRate({ data = [] }: GoogleTab): number {
 
 // Writing
 
+/** Refuses to write under headers that say the typed columns aren't where they were. */
+function checkHeaders(tab: Tab, [headers = []]: RawRow[]): void {
+  if (HEADERS[tab].every((header, i) => String(headers[i] ?? '').trim() === header)) return;
+  const places = HEADERS[tab].map((header, i) => `"${header}" in column ${'ABC'[i]}`);
+  throw new SheetError(
+    'did-not-happen',
+    `Row 1 of "${TABS[tab]}" must have ${places.slice(0, -1).join(', ')} and ${places.at(-1)}. Put the columns or their headers back.`,
+  );
+}
+
 interface Plan {
   /** Where the new row goes. */
   row: number;
@@ -313,14 +328,6 @@ const hasFormulas = (values: Cell[]): boolean =>
  * the block beside it, so the cells are written in place.
  */
 function transferPlan(tab: GoogleTab, last: number, cells: Cell[]): Plan {
-  // With no table to say where the columns are, the headers do.
-  const headers = typedRows('transfers', tab)[0] ?? [];
-  if (TRANSFER_HEADERS.some((header, i) => String(headers[i] ?? '').trim() !== header)) {
-    throw new SheetError(
-      'did-not-happen',
-      `Row 1 of "${TABS.transfers}" must have "Date" in column A and "Amount" in column B. Put the columns or their headers back.`,
-    );
-  }
   const row = last + 1;
   const sheetId = idOf(tab);
   const missing = row - (tab.properties.gridProperties?.rowCount ?? row);

@@ -37,6 +37,9 @@ The **Hourly Rate** over the latest **Sessions** that add up to 1,000 hours or, 
 **Entry**:
 A **Session** or a **Transfer**, where it doesn't matter which: what the player adds or edits.
 
+**Unsaved Entry**:
+An added **Session** or **Transfer** kept on the phone because the sheet isn't known to hold it. It is in no figure or list, and is sent again only when the player says so. A correction of a row is never one.
+
 **Matching Row**:
 A row that already holds exactly the values about to be added: the same date, hours and **Result** for a **Session**, or the same date and amount for a **Transfer**.
 

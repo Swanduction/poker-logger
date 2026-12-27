@@ -121,6 +121,9 @@ test('The app can be installed: a manifest with a name, icons at 192 and 512 px,
 });
 
 test.describe('The app fixture', () => {
+  // These are about the server. With a service worker the page opens without it: e2e/unsaved.spec.ts.
+  test.use({ serviceWorkers: 'block' });
+
   test('refuses access when told to, the page included', async ({ page, app }) => {
     app.refuseAccess();
     expect((await page.goto('/'))!.status()).toBe(403);

@@ -27,7 +27,7 @@ import {
 } from '../sheet/index.ts';
 import { isCalendarDate, rowRules } from '../sheet/rows.ts';
 import { calculateStats, inDateOrder, type Period } from '../stats/index.ts';
-import type { AddBody, EditBody, ErrorBody, ErrorKind, ResultsAnswer } from './answers.ts';
+import type { AddBody, EditBody, ErrorBody, ErrorKind, ForSheet, ResultsAnswer } from './answers.ts';
 
 export interface ApiOptions {
   sheet: ResultsSheet;
@@ -59,6 +59,7 @@ export function createApi({ sheet, now }: ApiOptions): Hono {
     if (err instanceof InvalidEntry) {
       return c.json({ ...errorBody('invalid-entry', err.message), faults: err.faults }, 400);
     }
+    if (err instanceof OtherSheet) return c.json(errorBody('other-sheet', err.message), 409);
     if (err instanceof SheetError) {
       console.error(`poker-logger: ${c.req.method} ${c.req.path}: ${err.message}`);
       const kind = err.failure === 'did-not-happen' ? 'sheet-failed' : 'outcome-unknown';
@@ -82,6 +83,11 @@ export function createApi({ sheet, now }: ApiOptions): Hono {
     return c.json(answer);
   });
 
+  /** Lets an add or edit through only when it is for this sheet. */
+  const requireThisSheet = (given: Given<ForSheet>): void => {
+    if ((given.madeUp !== false) !== madeUp) throw new OtherSheet(madeUp);
+  };
+
   const takeTurn = turns();
 
   function routes<T>(path: string, kind: EntryKind<T>): void {
@@ -94,6 +100,7 @@ export function createApi({ sheet, now }: ApiOptions): Hono {
 
     api.post(path, async (c) => {
       const body = await readObject<Given<AddBody<T>>>(c);
+      requireThisSheet(body);
       const value = valid(body);
       return c.json(await takeTurn(() => kind.add(value, { addAnyway: body.addAnyway === true })));
     });
@@ -104,6 +111,7 @@ export function createApi({ sheet, now }: ApiOptions): Hono {
       if (!isObject(body.expected) || !isObject(body.to)) {
         throw new BadRequest('An edit needs the values the row held, and the new ones.');
       }
+      requireThisSheet(body);
       // Only ever compared with the row, so values that make no sense just don't match.
       const expected = body.expected as T;
       const to = valid(body.to as Given<T>);
@@ -133,6 +141,17 @@ export function createApi({ sheet, now }: ApiOptions): Hono {
 
 /** A request that makes no sense. `message` is for the player. */
 class BadRequest extends Error {}
+
+/** An entry for made-up data sent to the player's own sheet, or the other way round. */
+class OtherSheet extends Error {
+  constructor(madeUp: boolean) {
+    super(
+      madeUp
+        ? 'Nothing was written: this entry is for your own sheet, and the app shows made-up data now.'
+        : 'Nothing was written: this entry was made before the app showed your own sheet. Discard it, and enter it again if it is real.',
+    );
+  }
+}
 
 /** An entry that can't be saved as it is. */
 class InvalidEntry extends Error {

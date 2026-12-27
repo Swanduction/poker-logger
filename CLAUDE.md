@@ -9,7 +9,8 @@
   - `src/entries/`: what makes a Session or Transfer one that can be saved. The page and the server both check with it; rows already in the sheet follow the looser `src/sheet/rows.ts`.
   - `src/stats/`: every figure, pure. The page only formats them.
   - `src/server/main.ts` is the only file that reads settings; `access.ts` decides who gets in; `answers.ts` holds the types the server and the page share.
-  - `src/web/saves.ts` owns the open form and every save under way, so a save outlives its form.
+  - `src/web/saves.ts` owns the open form and every save under way, so a save outlives its form. `tries.ts` is the one source of truth on what may be in the sheet, kept on the phone and shared by every open page.
+  - `src/web/public/sw.js` opens the page without the PC; it never touches `/api`. `kept-figures.ts` keeps the last figures.
   - `tests/sheet-contract.ts` runs against every sheet implementation. `tests/harness.ts` (API tests) and `e2e/serve.ts` (browser tests) start the real server on a fake sheet.
 
 ## Run

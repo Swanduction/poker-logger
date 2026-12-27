@@ -52,6 +52,8 @@ scripts/live/update
 
 It builds the newest `main` beside the running release, switches to it, checks that it answers and prints the commit it left running. To build something else, name a branch on GitHub, a tag or a commit: `scripts/live/update --ref <ref>`.
 
+The phone uses the new version the next time the app is opened there with a connection; entries kept on the phone stay.
+
 When it fails it says which step failed. The release that was running keeps running, or is put back if the new one doesn't answer. Ctrl-C is safe too. If an update is killed outright, or WSL shuts down during one, the next update first goes back to the last release that answered. `scripts/live/update --help` lists the time limits.
 
 ## Look at it

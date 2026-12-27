@@ -22,17 +22,26 @@ export interface ResultsAnswer extends Omit<SheetContents, 'sessions'> {
 }
 
 /**
+ * Every add and edit says which sheet it is for, so that one made while the page showed
+ * made-up data never reaches the player's own sheet, nor the other way round. One that
+ * doesn't say counts as made-up. A mismatch is refused with `other-sheet`.
+ */
+export interface ForSheet {
+  madeUp?: boolean;
+}
+
+/**
  * What `POST /api/sessions` and `POST /api/transfers` take. They answer with the sheet's
  * AddOutcome: added, or not written because rows match. `addAnyway` writes it even so.
  */
-export type AddBody<T> = T & { addAnyway?: boolean };
+export type AddBody<T> = T & ForSheet & { addAnyway?: boolean };
 
 /**
  * What `PUT /api/sessions/<row>` and `PUT /api/transfers/<row>` take: the values the row
  * held when it was loaded, and those it should hold. They answer with the sheet's
  * EditOutcome, where `edited` also covers a row that already holds `to`.
  */
-export interface EditBody<T> {
+export interface EditBody<T> extends ForSheet {
   expected: T;
   to: T;
 }
@@ -42,6 +51,8 @@ export type ErrorKind =
   | 'bad-request'
   /** A Session or Transfer that can't be saved as it is: `faults` says why. */
   | 'invalid-entry'
+  /** An add or edit for made-up data sent to the player's own sheet, or the other way round. Nothing was written. */
+  | 'other-sheet'
   /** The sheet couldn't be read or written. Nothing was written, for certain. */
   | 'sheet-failed'
   /** The sheet was asked to write, and may or may not have done it. */

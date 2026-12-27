@@ -50,6 +50,14 @@ export const formatMonth = (month: string): string => monthFormat.format(new Dat
 /** `6.5` */
 export const formatHours = (hours: number): string => hoursFormat.format(hours);
 
+const momentFormat = new Intl.DateTimeFormat('en-US', { dateStyle: 'medium', timeStyle: 'short' });
+
+/** `Dec 26, 2026, 10:30 PM`, by the phone's own clock and time zone. */
+export const formatMoment = (ms: number): string => momentFormat.format(ms);
+
+/** ` 2 times`, or nothing for once. */
+export const formatTimes = (count: number): string => (count > 1 ? ` ${count} times` : '');
+
 /** `Dec 26, 2026, 4.5 hours, −$150`; a Transfer has no hours. */
 export function describeEntry(entry: Entry): string {
   const date = formatDate(entry.value.date);

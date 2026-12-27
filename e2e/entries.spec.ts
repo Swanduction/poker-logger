@@ -21,12 +21,16 @@ test.beforeEach(async ({ page }) => {
   await expect(figure(page, 'Profit')).toHaveText('$300');
 });
 
-const button = (page: Page, name: string): Locator => page.getByRole('button', { name, exact: true });
+const button = (within: Page | Locator, name: string): Locator => within.getByRole('button', { name, exact: true });
 const field = (page: Page, name: string): Locator => page.getByRole('textbox', { name });
 const date = (page: Page): Locator => page.getByLabel('Date', { exact: true });
 const alert = (page: Page): Locator => page.getByRole('alert');
 /** The page's word, outside any form, that an entry may be in the sheet. */
 const doubt = (page: Page, entry: string): Locator => alert(page).filter({ hasText: `It may have been saved: ${entry}` });
+/** One Unsaved Entry of those kept on the phone, by its words. */
+const kept = (page: Page, entry: string): Locator =>
+  page.getByRole('region', { name: 'Kept on this phone' }).getByRole('alert').filter({ hasText: entry });
+const LOST = 'Dec 26, 2026, 4.5 hours, −$150';
 const saved = (page: Page): Locator => page.getByRole('status').filter({ hasText: 'Saved:' });
 const sessions = (page: Page): Locator => page.getByRole('table', { name: 'Sessions' });
 const transfers = (page: Page): Locator => page.getByRole('table', { name: 'Transfers' });
@@ -214,7 +218,7 @@ test.describe('Leaving the form while its save is on the way', () => {
     held.release();
 
     await expect(alert(page)).toContainText('Not saved: Dec 26, 2026, 4.5 hours, −$150');
-    await page.getByRole('link', { name: 'Open the form' }).click();
+    await button(page, 'Edit').click();
     await expect(field(page, 'Hours')).toHaveValue('4.5');
     await expect(field(page, 'Result')).toHaveValue('150');
     await button(page, 'Save').click();
@@ -342,12 +346,13 @@ test('An edit to a row that changed in the sheet writes nothing, shows both, and
   expect(app.sheet.rows('sessions')[1]).toEqual(['2026-03-12', 7, 125]);
 });
 
-test('A failed add leaves the form open with everything typed, and says nothing was saved', async ({ page, app }) => {
+test('A failed add closes the form, says nothing was saved, and keeps everything typed', async ({ page, app }) => {
   await typeLostSession(page);
   app.sheet.failNext('did-not-happen', 'write');
   await button(page, 'Save').click();
 
-  await expect(alert(page)).toContainText('Not saved.');
+  await expect(kept(page, LOST)).toContainText('Not saved:');
+  await button(page, 'Edit').click();
   await expect(date(page)).toHaveValue('2026-12-26');
   await expect(field(page, 'Hours')).toHaveValue('4.5');
   await expect(page.getByRole('radio', { name: 'Lost' })).toBeChecked();
@@ -358,11 +363,12 @@ test('A failed add leaves the form open with everything typed, and says nothing 
   expect(app.sheet.rows('sessions')).toHaveLength(3);
 });
 
-test('An add with an unknown outcome leaves the form open, and trying again finds the row that landed', async ({ page, app }) => {
+test('An add with an unknown outcome is kept, and trying again finds the row that landed', async ({ page, app }) => {
   await typeLostSession(page);
   app.sheet.failNext('unknown-and-written');
   await button(page, 'Save').click();
-  await expect(alert(page)).toContainText('It may have been saved.');
+  await expect(kept(page, LOST)).toContainText('It may have been saved:');
+  await button(page, 'Edit').click();
   await expect(field(page, 'Hours')).toHaveValue('4.5');
 
   await button(page, 'Save').click();
@@ -389,42 +395,44 @@ test('With no answer from the PC a save may have landed', async ({ page, app }) 
   await typeLostSession(page);
   app.answer502('/api');
   await button(page, 'Save').click();
-  await expect(alert(page)).toContainText('It may have been saved.');
+  await expect(kept(page, LOST)).toContainText('It may have been saved:');
 });
 
 test('A first try that is refused access was not saved', async ({ page, app }) => {
   await typeLostSession(page);
   app.refuseAccess();
   await button(page, 'Save').click();
-  await expect(alert(page)).toContainText('Not saved.');
+  await expect(kept(page, LOST)).toContainText('Not saved:');
 });
 
 test.describe('Once a save may have landed, the page keeps saying so until the sheet has been checked', () => {
   test('of an add, whatever later tries answer', async ({ page, app }) => {
+    const entry = kept(page, LOST);
     await typeLostSession(page);
     app.sheet.failNext('unknown-and-written');
     await button(page, 'Save').click();
-    await expect(alert(page)).toContainText('It may have been saved.');
+    await expect(entry).toContainText('It may have been saved:');
 
     app.sheet.failNext('did-not-happen', 'write');
-    await button(page, 'Save').click();
-    await expect(alert(page)).toContainText('The sheet could not be reached.');
-    await expect(alert(page)).toContainText('It may have been saved.');
+    await button(entry, 'Retry').click();
+    await expect(entry).toContainText('The sheet could not be reached.');
+    await expect(entry).toContainText('It may have been saved:');
     app.refuseAccess();
-    await button(page, 'Save').click();
-    await expect(alert(page)).toContainText('The server answered 403.');
-    await expect(alert(page)).toContainText('It may have been saved.');
-    await expect(alert(page)).not.toContainText('Not saved');
+    await button(entry, 'Retry').click();
+    await expect(entry).toContainText('The server answered 403.');
+    await expect(entry).toContainText('It may have been saved:');
+    await expect(page.getByText('Not saved')).toHaveCount(0);
+    await button(entry, 'Edit').click();
     await field(page, 'Hours').fill('');
     await button(page, 'Save').click();
     await expect(page.getByText('Enter the hours.')).toBeVisible();
-    await expect(alert(page)).toContainText('may have been saved: Dec 26, 2026, 4.5 hours, −$150');
+    await expect(entry).toContainText('may have been saved: Dec 26, 2026, 4.5 hours, −$150');
     await field(page, 'Hours').fill('4.5');
 
     app.answerNormally();
     await button(page, 'Save').click();
-    await expect(alert(page)).toContainText('Your sheet already has this Session');
-    await expect(alert(page)).not.toContainText('may have been saved');
+    await expect(page.getByRole('form').getByRole('alert')).toContainText('Your sheet already has this Session');
+    await expect(page.getByText('may have been saved')).toHaveCount(0);
     expect(app.sheet.rows('sessions')).toHaveLength(3);
   });
 
@@ -456,12 +464,13 @@ test.describe('Once a save may have landed, the page keeps saying so until the s
     await typeLostSession(page);
     app.sheet.failNext('unknown-and-written');
     await button(page, 'Save').click();
-    await expect(alert(page)).toContainText('It may have been saved.');
+    await expect(alert(page)).toContainText('It may have been saved:');
 
     // The matching row is out of the way, so that the second try gets as far as being held.
     app.sheet.changeRow('sessions', 4, [null, null, null]);
     app.sheet.failNext('did-not-happen', 'write');
     const held = app.sheet.holdNext('write');
+    await button(page, 'Edit').click();
     await button(page, 'Save').click();
     await held.reached;
     await button(page, 'Close').click();
@@ -476,7 +485,8 @@ test.describe('Once a save may have landed, the page keeps saying so until the s
     await typeLostSession(page);
     app.sheet.failNext('unknown-and-written');
     await button(page, 'Save').click();
-    await expect(alert(page)).toContainText('It may have been saved.');
+    await expect(alert(page)).toContainText('It may have been saved:');
+    await button(page, 'Edit').click();
     await field(page, 'Hours').fill('5');
     await button(page, 'Save').click();
     await expect(saved(page)).toContainText('Dec 26, 2026, 5 hours, −$150');
@@ -549,7 +559,8 @@ test.describe('Once a save may have landed, the page keeps saying so until the s
     await typeLostSession(page);
     app.sheet.failNext('unknown-and-written');
     await button(page, 'Save').click();
-    await expect(alert(page)).toContainText('It may have been saved.');
+    await expect(alert(page)).toContainText('It may have been saved:');
+    await button(page, 'Edit').click();
     await field(page, 'Hours').fill('5');
     await button(page, 'Save').click();
     const first = doubt(page, 'Dec 26, 2026, 4.5 hours, −$150');
@@ -570,10 +581,12 @@ test.describe('Once a save may have landed, the page keeps saying so until the s
     await typeLostSession(page);
     app.sheet.failNext('unknown-and-not-written');
     await button(page, 'Save').click();
-    await expect(alert(page)).toContainText('It may have been saved.');
+    await expect(inDoubt).toBeVisible();
+    await button(page, 'Edit').click();
     await button(page, 'Cancel').click();
     await expect(inDoubt).toBeVisible();
-    await button(page, 'Dismiss').click();
+    await button(page, 'Discard').click();
+    await button(page, 'Yes, discard it').click();
     await expect(inDoubt).toBeHidden();
 
     await typeLostSession(page);
@@ -593,7 +606,10 @@ test.describe('Once a save may have landed, the page keeps saying so until the s
     await expect(alert(page)).toContainText('already has this Session, so');
     app.sheet.failNext('unknown-and-written');
     await button(page, 'Save anyway').click();
-    await expect(alert(page)).toContainText('It may have been saved.');
+    await expect(alert(page)).toContainText('It may have been saved:');
+    await button(page, 'Retry').click();
+    await expect(alert(page)).toContainText('already has this Session 2 times.');
+    await button(page, 'Edit').click();
     await button(page, 'Save').click();
     await expect(alert(page)).toContainText('already has this Session 2 times, so');
     await expect(alert(page).getByRole('listitem')).toHaveCount(2);

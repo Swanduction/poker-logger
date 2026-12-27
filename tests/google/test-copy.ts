@@ -96,6 +96,8 @@ export interface TestCopy extends SheetDriver {
   snapshot(): Promise<Snapshot>;
   /** Rows `from` to `to` of a tab, columns A to I. */
   rows(tab: Tab, from: number, to: number): Promise<RowView[]>;
+  /** The summary block's results, each by the label in J beside it. */
+  summary(): Promise<Record<string, Record<string, unknown> | undefined>>;
   /** Waits until there is room under Google's per-minute quotas for one more test. */
   ready(): Promise<void>;
   /** Undoes everything, checks that the copy is as it was, and lets the next run in. */
@@ -253,6 +255,16 @@ export async function openTestCopy({
           shown: values.map((c) => c.formattedValue),
           numberFormats: values.map((c) => c.effectiveFormat?.numberFormat),
         }));
+      },
+      async summary() {
+        const found = (await api.reading((get) =>
+          get(new URLSearchParams({ ranges: `'${TABS.sessions}'!J:K`, fields: 'sheets.data.rowData.values.effectiveValue' })),
+        )) as { sheets: { data: { rowData?: { values?: { effectiveValue?: Record<string, unknown> }[] }[] }[] }[] };
+        return Object.fromEntries(
+          (found.sheets[0]?.data[0]?.rowData ?? []).flatMap(({ values: [label, result] = [] }) =>
+            typeof label?.effectiveValue?.stringValue === 'string' ? [[label.effectiveValue.stringValue.trim(), result?.effectiveValue]] : [],
+          ),
+        );
       },
       ready: () => calls.waitForRoom(),
       async close() {

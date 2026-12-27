@@ -12,7 +12,7 @@ import { PeriodPicker } from './period-picker.ts';
 import { choiceLabel, formatDates } from './periods.ts';
 import { Results } from './results.ts';
 import { SaveNotices } from './save-notices.ts';
-import { listBehind, Saves } from './saves.ts';
+import { Saves, viewBehind } from './saves.ts';
 import { SessionList } from './session-list.ts';
 import { TransferList } from './transfer-list.ts';
 import { TrendsView } from './trends-view.ts';
@@ -26,9 +26,9 @@ const VIEWS = [
   { id: 'transfers', label: 'Transfers', followsPeriod: false },
 ] as const;
 
-/** A form's address gives the list behind it, for when that form can't be opened. */
+/** A form's address gives the view behind it, for when that form can't be opened. */
 const viewInAddress = () => {
-  const id = listBehind(location.hash) ?? location.hash.slice(1);
+  const id = viewBehind(location.hash) ?? location.hash.slice(1);
   return VIEWS.find((view) => view.id === id) ?? VIEWS[0];
 };
 
@@ -60,7 +60,7 @@ const viewInAddress = () => {
         @if (view().followsPeriod) {
           <period-picker />
         }
-        @if (results.error(); as error) {
+        @if (error(); as error) {
           <div class="load-error" role="alert">
             <p>{{ error }}</p>
             <button type="button" (click)="results.load()" [disabled]="results.loading()">Try again</button>
@@ -89,7 +89,7 @@ const viewInAddress = () => {
           } @else if (results.loading()) {
             <p class="muted" role="status">Loading…</p>
           }
-        } @else if (results.answer(); as answer) {
+        } @else if (results.lists()?.answer; as answer) {
           @if (view().id === 'sessions') {
             <session-list [sessions]="answer.sessions" />
           } @else {
@@ -121,9 +121,18 @@ export class App {
     return from === null || to === null ? null : formatDates({ from, to });
   });
 
+  /** What went wrong with the last load, said of what is on screen. */
+  protected readonly error = computed(() =>
+    this.results.trouble(this.view().followsPeriod ? this.results.figures() : this.results.lists()),
+  );
+
   constructor() {
     this.saves.show(location.hash);
     void this.results.load();
+    // The app may have been in the background for days.
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') void this.results.load();
+    });
   }
 
   protected openViewInAddress(): void {

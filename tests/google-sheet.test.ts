@@ -263,6 +263,51 @@ describe('When a column was put in on the left', () => {
   });
 });
 
+describe('When the hours and Result columns were swapped', () => {
+  /** The player drags column C to the left of B: the values and the headers move together. */
+  function swapColumns({ tabs: [main] }: StandIn): void {
+    for (const cells of main!.cells) if (cells) [cells[1], cells[2]] = [cells[2], cells[1]];
+  }
+  const FIX = '"Duration (hrs)" in column B and "Amount" in column C';
+
+  it.each([
+    ['', {}],
+    [', "Save anyway" included', { addAnyway: true }],
+  ])('adding a Session is refused, saying what to fix%s', async (_what, options) => {
+    const standIn = createStandIn([['2025-01-05', -123.45, 4.5]]); // swapped, it reads as a match
+    swapColumns(standIn);
+
+    const err = await failure(open(standIn).addSession(session, options));
+
+    expect(err.failure).toBe('did-not-happen');
+    expect(err.message).toContain('"Sessions + Summary"');
+    expect(err.message).toContain(FIX);
+    expect(sent(standIn, 'write')).toEqual([]);
+  });
+
+  it('an edit is refused even where the row reads the same either way', async () => {
+    const standIn = createStandIn([['2025-01-03', 4, 4]]);
+    swapColumns(standIn);
+
+    const was = { date: '2025-01-03', hours: 4, resultCents: 400 };
+    const err = await failure(open(standIn).editSession(2, was, { ...was, hours: 5 }));
+
+    expect(err.failure).toBe('did-not-happen');
+    expect(err.message).toContain(FIX);
+    expect(sent(standIn, 'write')).toEqual([]);
+  });
+});
+
+it('An edit of a Transfer is refused when its columns have lost their headers', async () => {
+  const standIn = createStandIn();
+  standIn.tabs[2]!.cells[0]!.splice(0, 2, cell('Amount'), cell('Date'));
+
+  const was = { date: '2025-01-01', amountCents: 100000 };
+  expect((await failure(open(standIn).editTransfer(2, was, { ...was, amountCents: 5 }))).message).toContain('"Date"');
+
+  expect(sent(standIn, 'write')).toEqual([]);
+});
+
 describe('Editing', () => {
   it('writes only the typed cells', async () => {
     const standIn = createStandIn([['2025-01-03', 4, 200], ['2025-01-05', 4.5, -123.45]]);
@@ -472,7 +517,7 @@ describe('Behind the server', () => {
     onTestFinished(() => server.close());
     const send = async (method: string, path: string, body: object) => {
       const headers = { 'content-type': 'application/json', origin: server.url };
-      return (await fetch(`${server.url}/api${path}`, { method, headers, body: JSON.stringify(body) })).json();
+      return (await fetch(`${server.url}/api${path}`, { method, headers, body: JSON.stringify({ ...body, madeUp: false }) })).json();
     };
     const was = { date: '2025-01-01', amountCents: 100 };
     const to = { ...was, date: '2025-02-01' };
@@ -486,6 +531,27 @@ describe('Behind the server', () => {
 
     expect(entered(standIn, 2, 2).slice(0, 2)).toEqual([45689, '=3-2']);
     expect(sent(standIn, 'write')).toHaveLength(2);
+  });
+
+  it.each([
+    ['that does not say which sheet it is for', {}],
+    ['made for made-up data', { madeUp: true }],
+  ])('refuses an add or an edit %s, and writes nothing', async (_what, says) => {
+    const standIn = createStandIn(undefined, [['2025-01-01', 1]]);
+    const server = await startServer({ sheet: open(standIn), access: { devLogin: true }, closeGraceMs: 0 });
+    onTestFinished(() => server.close());
+    const was = { date: '2025-01-01', amountCents: 100 };
+    const send = async (method: string, path: string, body: object) => {
+      const headers = { 'content-type': 'application/json', origin: server.url };
+      const res = await fetch(`${server.url}/api${path}`, { method, headers, body: JSON.stringify({ ...body, ...says }) });
+      return { status: res.status, body: await res.json() };
+    };
+
+    const refused = { status: 409, body: { kind: 'other-sheet', madeUp: false } };
+    expect(await send('POST', '/sessions', session)).toMatchObject(refused);
+    expect(await send('POST', '/sessions', { ...session, addAnyway: true })).toMatchObject(refused);
+    expect(await send('PUT', '/transfers/2', { expected: was, to: { ...was, amountCents: 5 } })).toMatchObject(refused);
+    expect(sent(standIn, 'write')).toEqual([]);
   });
 });
 

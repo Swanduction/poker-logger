@@ -31,13 +31,15 @@ export interface TestServerOptions {
   now?: () => Date;
   /** The built page's directory. Defaults to an empty one. */
   pageDir?: string;
+  /** Whether the sheet says its rows are made up. Default: true. */
+  madeUp?: boolean;
 }
 
 export async function startTestServer(
   seed: FakeSeed = {},
   options: TestServerOptions = {},
 ): Promise<TestServer> {
-  const sheet = createFakeSheet(seed);
+  const sheet = Object.assign(createFakeSheet(seed), { madeUp: options.madeUp ?? true });
   const server = await startServer({
     sheet,
     access: { login: LOGIN },

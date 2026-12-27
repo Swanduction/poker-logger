@@ -3,13 +3,15 @@
 // dates in 1999. The copy's own values are real: tests here compare them inside, and
 // report cell addresses and column names only.
 import { chromium } from '@playwright/test';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished } from 'vitest';
+import type { ResultsAnswer } from '../../src/server/answers.ts';
+import { startServer } from '../../src/server/server.ts';
 import { TABS } from '../../src/sheet/index.ts';
 import { runMain } from '../main-process.ts';
 import { describeSheetContract } from '../sheet-contract.ts';
 import { SHOWN } from './reporter.ts';
 import { createGoogleSheet } from '../../src/sheet/google.ts';
-import { changes, EXTRA_TAB, openTestCopy, readTestSettings, TEST_ENV_FILE, type Snapshot, type TestCopy } from './test-copy.ts';
+import { changes, EXTRA_TAB, openTestCopy, readTestSettings, SafeError, TEST_ENV_FILE, type Snapshot, type TestCopy } from './test-copy.ts';
 
 const settings = readTestSettings(TEST_ENV_FILE);
 let copy: TestCopy;
@@ -204,7 +206,7 @@ describe('A tab with no free row left', () => {
   it('gets one for a Session', async () => {
     const formulas = (row: number) => [`=C${row}/B${row}`, `=D${row}`, `=C${row}`, `=SUM($B$2:B${row})`, `=D${row}`, `=D${row}`];
     await addFullTab(
-      [[...'abcdefghi'].map((c) => `Head ${c}`), [36163, 4, 200, ...formulas(2)], [36164, 5, 100, ...formulas(3)]],
+      [['Date', 'Duration (hrs)', 'Amount', ...'defghi'].map((c) => (c.length > 1 ? c : `Head ${c}`)), [36163, 4, 200, ...formulas(2)], [36164, 5, 100, ...formulas(3)]],
       11,
       true,
     );
@@ -235,6 +237,47 @@ describe('A tab with no free row left', () => {
       rows: 3,
       B3: { numberValue: -300.5 },
     });
+  });
+});
+
+describe("The app's figures", () => {
+  it("are the sheet's own, to the cent or the precision shown", async () => {
+    const login = 'player@example.com';
+    const server = await startServer({ sheet: copy.sheet, access: { login } });
+    onTestFinished(() => server.close());
+    const answer = await fetch(`${server.url}/api/results`, { headers: { 'tailscale-user-login': login } });
+    const { sessions, unreadableRows, stats } = (await answer.json()) as ResultsAnswer;
+    const [summary, rows] = [await copy.summary(), await copy.rows('sessions', 2, last.sessions)];
+
+    const wrong: string[] = [];
+    /** `most` is how far apart they may be: half of the last digit the app shows. */
+    const compare = (what: string, app: number | null, cell: Record<string, unknown> | undefined, unit: number, most: number) => {
+      const own = cell?.numberValue;
+      if (app === null || typeof own !== 'number' || !(Math.abs(app - own * unit) <= most + 1e-6)) wrong.push(what);
+    };
+    const HALF_CENT = 0.5;
+    compare('Profit', stats.profitCents, summary['Net Profit'], 100, HALF_CENT);
+    compare('Bankroll', stats.bankrollCents, summary['Current Balance'], 100, HALF_CENT);
+    compare('hours', stats.hours, summary['Total Hours'], 1, 0);
+    compare('Hourly Rate', stats.hourlyRateCents, summary['Hourly Rate'], 100, HALF_CENT);
+    compare('BB/hour', stats.bbPerHour, summary['BB/Hour'], 1, 0);
+    // Counted down to its row, so the last row's covers every Session, whatever their order.
+    compare('winning percentage', stats.winningPercentage, rows.at(-1)?.effective[8], 100, 0.05);
+
+    // The sheet runs down its rows and the app through the dates: the same while no later row is earlier.
+    const byRow = sessions.toSorted((a, b) => a.row - b.row);
+    const outOfOrder = byRow.findIndex(({ date }, i) => byRow.slice(i + 1).some((later) => later.date < date));
+    const leading = outOfOrder < 0 ? byRow : byRow.slice(0, outOfOrder);
+    const points = new Map(stats.points.map((p) => [p.row, p]));
+    for (const { row } of leading) {
+      const { effective } = rows[row - 2]!;
+      compare(`EWMA in row ${row}`, points.get(row)!.ewmaCents, effective[4], 100, HALF_CENT);
+      compare(`running Profit in row ${row}`, points.get(row)!.runningProfitCents, effective[5], 100, HALF_CENT);
+    }
+    const stopped = outOfOrder < 0 ? 'the last row' : `row ${leading.at(-1)?.row ?? 1}, since row ${byRow[outOfOrder]!.row} is dated after a row below it`;
+    console.log(`${SHOWN}compared 6 totals, and EWMA and running Profit in ${leading.length} of ${byRow.length} rows, up to ${stopped}; ${unreadableRows.length} rows are unreadable`);
+    if (leading.length === 0) throw new SafeError('no row could be compared');
+    if (wrong.length > 0) throw new SafeError(`the app and the sheet differ in: ${wrong.join(', ')}`);
   });
 });
 

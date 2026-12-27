@@ -351,3 +351,42 @@ it('The API has no way to delete', async () => {
   expect(server.sheet.rows('sessions')).toHaveLength(1);
   expect(server.sheet.rows('transfers')).toHaveLength(1);
 });
+
+describe('Entries for the other sheet', () => {
+  const seed = { sessions: [['2026-01-10', 4, 200]], transfers: [['2026-01-10', 200]] } as const;
+  const was = { date: '2026-01-10', hours: 4, resultCents: 20000 };
+  const wasMoved = { date: '2026-01-10', amountCents: 20000 };
+
+  /** Every way to write, each saying (or not) which kind of sheet it is for. */
+  const all = (server: TestServer, says: object) =>
+    Promise.all([
+      addSession(server, { ...lost, ...says }),
+      addSession(server, { ...lost, ...says, addAnyway: true }),
+      addTransfer(server, { ...moneyIn, ...says }),
+      editSession(server, 2, { expected: was, to: lost, ...says }),
+      editTransfer(server, 2, { expected: wasMoved, to: moneyIn, ...says }),
+    ]);
+
+  it.each([
+    ['made-up entries, by the player’s own sheet', false, { madeUp: true }],
+    ['entries that don’t say, by the player’s own sheet', false, {}],
+    ['entries that say something else, by the player’s own sheet', false, { madeUp: 'false' }],
+    ['the player’s own entries, by made-up data', true, { madeUp: false }],
+  ])('are refused with nothing written: %s', async (_, madeUp, says) => {
+    const server = await startTestServer(seed, { now, madeUp });
+    for (const res of await all(server, says)) {
+      expect(res).toMatchObject({ status: 409, body: { kind: 'other-sheet', madeUp } });
+      expect((res.body as unknown as ErrorBody).error).toContain('Nothing was written');
+    }
+    expect(server.sheet.writes).toBe(0);
+  });
+
+  it.each([
+    ['made-up entries, by made-up data', true, { madeUp: true }],
+    ['entries that don’t say, by made-up data', true, {}],
+    ['the player’s own entries, by their own sheet', false, { madeUp: false }],
+  ])('are not those of the same kind: %s', async (_, madeUp, says) => {
+    const server = await startTestServer(seed, { now, madeUp });
+    expect((await all(server, says)).map(({ status }) => status)).toEqual([200, 200, 200, 200, 200]);
+  });
+});

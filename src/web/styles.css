@@ -195,6 +195,12 @@ entry-form form {
 .notice > :first-child {
   margin-top: 0;
 }
+.notice code {
+  font-size: 0.85rem;
+}
+.notice .actions {
+  flex-wrap: wrap;
+}
 .outcome > :last-child {
   margin-bottom: 0;
 }

@@ -1,11 +1,14 @@
-// The page's results: the Period the player chose, the last answer from the API, and what
-// went wrong. Every component that shows results reads them here.
+// The page's results: the Period the player chose, the last answers from the API, and what
+// went wrong. Every component that shows results reads them here. While the PC can't be
+// reached they are the last ones this phone loaded, and the page says so.
 //
 // The last load() wins: starting one drops whichever was on its way, so an older answer
 // can never replace a newer one.
 import { computed, Injectable, signal } from '@angular/core';
 import type { Period } from '../stats/index.ts';
 import { api, ApiError, type ResultsAnswer } from './api.ts';
+import { formatMoment } from './format.ts';
+import { forgetFigures, keepFigures, keptFigures } from './kept-figures.ts';
 import { choiceLabel, periodOf, sameChoice, todayOnPhone, type PeriodChoice } from './periods.ts';
 
 /** An answer with the choice it was loaded for, so its label always matches its figures. */
@@ -14,41 +17,71 @@ export interface Loaded {
   /** The dates the choice covered when it was loaded. */
   period: Period;
   answer: ResultsAnswer;
+  /** When, by the phone's clock, in milliseconds. */
+  loadedAt: number;
+}
+
+/** Why the last load failed. */
+interface Trouble {
+  kind: 'failed' | 'unreachable' | 'refused';
+  /** For the player. */
+  message: string;
+  /** What was being loaded. */
+  choice: PeriodChoice;
 }
 
 @Injectable({ providedIn: 'root' })
 export class Results {
   readonly #chosen = signal<PeriodChoice>({ kind: 'all-time' });
   readonly #last = signal<Loaded | null>(null);
+  /** Figures kept on the phone for a Period, when an answer for another one is newer. */
+  readonly #kept = signal<Loaded | null>(null);
+  /** Stays until a load succeeds, so that whatever is on screen meanwhile is never taken for current. */
+  readonly #trouble = signal<Trouble | null>(null);
+  /** Whether something was saved that the answer on screen may not include. */
+  readonly #savedSince = signal(false);
   #underWay: AbortController | null = null;
 
   readonly chosen = this.#chosen.asReadonly();
   /** The last answer, whichever Period it was for: its lists hold everything. */
-  readonly answer = computed(() => this.#last()?.answer ?? null);
+  readonly lists = this.#last.asReadonly();
   /** The chosen Period's figures, or null while there are none for it. */
-  readonly figures = computed(() => {
-    const last = this.#last();
-    return last !== null && sameChoice(last.choice, this.#chosen()) ? last : null;
-  });
-  /** Whether something was saved that the answer on screen may not include. */
-  #savedSince = false;
+  readonly figures = computed(
+    () => [this.#last(), this.#kept()].find((l) => l !== null && sameChoice(l.choice, this.#chosen())) ?? null,
+  );
   readonly loading = signal(false);
-  /** Why the last load failed, for the player, or null when it didn't. */
-  readonly error = signal<string | null>(null);
-  /** Whether the server's data is made up, as far as it has said. */
-  readonly madeUp = signal(false);
+  /** Whether the sheet's data is made up, or null while nothing has said so. Figures on screen are never of the other kind. */
+  readonly madeUp = signal<boolean | null>(null);
 
   /** Chooses a Period and loads it. */
   choose(choice: PeriodChoice): Promise<void> {
-    if (!sameChoice(choice, this.#chosen())) this.error.set(null);
     this.#chosen.set(choice);
     return this.load();
   }
 
   /** Loads afresh after a save. Until a load succeeds, a failing one says the save landed. */
   loadAfterSave(): Promise<void> {
-    this.#savedSince = true;
+    this.#savedSince.set(true);
     return this.load();
+  }
+
+  /** What went wrong with the last load, given what is on screen all the same; null when nothing did. */
+  trouble(shown: Loaded | null): string | null {
+    const trouble = this.#trouble();
+    if (trouble === null) return null;
+    const { kind, message, choice } = trouble;
+    if (kind === 'refused') return message;
+    if (shown === null) {
+      if (!sameChoice(choice, this.#chosen())) return null; // the chosen one is still loading
+      const label = choiceLabel(this.#chosen());
+      return kind === 'unreachable'
+        ? `${message} ${label} was never loaded on this phone, so there is nothing to show for it.`
+        : `${label} could not be loaded. ${message}`;
+    }
+    const what = this.#savedSince()
+      ? 'Your entry was saved, but the figures are out of date: they could not be refreshed.'
+      : 'Your results could not be refreshed.';
+    return `${what} ${message} These were loaded on ${formatMoment(shown.loadedAt)} and may be out of date.`;
   }
 
   /** Loads the chosen Period afresh, keeping its figures on screen meanwhile. */
@@ -64,24 +97,67 @@ export class Results {
     try {
       const answer = await api.results(period, mine.signal);
       if (replaced()) return;
-      this.#last.set({ choice, period, answer });
-      this.#savedSince = false; // a save starts a load of its own, so the last one began after it
-      this.madeUp.set(answer.madeUp);
-      this.error.set(null);
+      const loaded = { choice, period, answer, loadedAt: Date.now() };
+      this.#isMadeUp(answer.madeUp);
+      this.#last.set(loaded);
+      this.#kept.set(null);
+      this.#savedSince.set(false); // a save starts a load of its own, so the last one began after it
+      this.#trouble.set(null);
+      void keepFigures(loaded);
     } catch (err) {
       if (replaced()) return;
-      const what =
-        this.figures() === null
-          ? `${choiceLabel(choice)} could not be loaded.`
-          : this.#savedSince
-            ? 'Your entry was saved, but the figures are out of date: they could not be refreshed.'
-            : 'Your results could not be refreshed. These are the last ones loaded.';
-      const known = err instanceof ApiError;
-      this.error.set(`${what} ${known ? err.message : 'Something went wrong in the app.'}`);
-      if (!known) throw err; // a fault of the page's own: the console gets it too
-      if (err.madeUp !== null) this.madeUp.set(err.madeUp);
+      if (!(err instanceof ApiError)) {
+        this.#trouble.set({ kind: 'failed', message: 'Something went wrong in the app.', choice });
+        throw err; // a fault of the page's own: the console gets it too
+      }
+      if (err.status === 403) {
+        this.refused();
+        return;
+      }
+      if (err.madeUp !== null) this.#isMadeUp(err.madeUp);
+      if (err.unreachable && this.figures() === null) {
+        const { chosen, newest } = await keptFigures(choice);
+        if (replaced()) return;
+        // Another page may have loaded them since this one last did, from the other sheet.
+        if (newest !== null && newest.loadedAt >= (this.#last()?.loadedAt ?? 0)) this.#isMadeUp(newest.answer.madeUp);
+        const ofThisSheet = (l: Loaded | null) => (l?.answer.madeUp === this.madeUp() ? l : null);
+        this.#kept.set(ofThisSheet(chosen));
+        if (this.#last() === null) this.#last.set(ofThisSheet(newest));
+      }
+      this.#trouble.set({ kind: err.unreachable ? 'unreachable' : 'failed', message: err.message, choice });
     } finally {
       if (!replaced()) this.loading.set(false);
+    }
+  }
+
+  /**
+   * The server refused access, to a load or to a save. Whoever is asking may not be the
+   * player, so no figures stay on screen or on the phone, whatever a later load says.
+   */
+  refused(): void {
+    this.#underWay?.abort();
+    this.#underWay = null;
+    this.loading.set(false);
+    this.#last.set(null);
+    this.#kept.set(null);
+    void forgetFigures();
+    this.#trouble.set({
+      kind: 'refused',
+      message: 'Access was refused: this app is open only to its owner’s Tailscale account.',
+      choice: this.#chosen(),
+    });
+  }
+
+  /** Whether the data was made up when this phone last loaded any: for an entry saved before anything has loaded. */
+  async wasMadeUp(): Promise<boolean | null> {
+    return this.madeUp() ?? (await keptFigures(this.#chosen())).newest?.answer.madeUp ?? null;
+  }
+
+  /** Notes which kind of data the sheet holds, and takes figures of the other kind off the screen. */
+  #isMadeUp(madeUp: boolean): void {
+    this.madeUp.set(madeUp);
+    for (const figures of [this.#last, this.#kept]) {
+      if (figures() !== null && figures()!.answer.madeUp !== madeUp) figures.set(null);
     }
   }
 }
