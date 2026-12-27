@@ -50,6 +50,15 @@ export type StandInFailure =
   | { slow: number; status?: number }
   | { lands: number; answer: 'never' | 'lost' | number };
 
+/** What is typed in the first `columns` cells of a row, or in all it has: a formula, a number or a text. */
+export const entered = (standIn: StandIn, tab: number, row: number, columns?: number): (string | number | null)[] => {
+  const cells = standIn.tabs[tab]!.cells[row - 1] ?? [];
+  return Array.from({ length: columns ?? cells.length }, (_, i) => {
+    const value = cells[i]?.userEnteredValue;
+    return value?.formulaValue ?? value?.numberValue ?? value?.stringValue ?? null;
+  });
+};
+
 export interface SentRequest {
   call: StandInCall;
   url: URL;

@@ -28,6 +28,8 @@ interface Trouble {
   message: string;
   /** What was being loaded. */
   choice: PeriodChoice;
+  /** Whether the phone holds figures for it that only another version of the app can show. */
+  ofOtherVersion?: boolean;
 }
 
 @Injectable({ providedIn: 'root' })
@@ -79,11 +81,14 @@ export class Results {
   trouble(shown: Loaded | null): string | null {
     const trouble = this.#trouble();
     if (trouble === null) return null;
-    const { kind, message, choice } = trouble;
+    const { kind, message, choice, ofOtherVersion } = trouble;
     if (kind === 'refused') return message;
     if (shown === null) {
       if (!sameChoice(choice, this.#chosen())) return null; // the chosen one is still loading
       const label = choiceLabel(this.#chosen());
+      if (ofOtherVersion) {
+        return `${message} ${label} was kept on this phone by another version of the app, and this one can’t show it.`;
+      }
       return kind === 'unreachable'
         ? `${message} ${label} ${choice.kind === 'custom' ? 'is not kept' : 'was never loaded'} on this phone, so there is nothing to show for it.`
         : `${label} could not be loaded. ${message}`;
@@ -127,16 +132,19 @@ export class Results {
         return;
       }
       if (err.madeUp !== null) this.#isMadeUp(err.madeUp, Date.now());
+      let ofOtherVersion = false;
       if (err.unreachable && this.figures() === null) {
-        const { chosen, newest } = await keptFigures(choice);
+        const found = await keptFigures(choice);
         if (replaced()) return;
+        const { chosen, newest } = found;
         // Another page may have loaded them, from the other sheet, since this one last heard which it is.
         if (newest !== null && newest.loadedAt >= this.#madeUpSince) this.#isMadeUp(newest.answer.madeUp, newest.loadedAt);
         const ofThisSheet = (l: Loaded | null) => (l?.answer.madeUp === this.madeUp() ? l : null);
         this.#kept.set(ofThisSheet(chosen));
         if (this.#last() === null) this.#last.set(ofThisSheet(newest));
+        ofOtherVersion = found.ofOtherVersion;
       }
-      this.#trouble.set({ kind: err.unreachable ? 'unreachable' : 'failed', message: err.message, choice });
+      this.#trouble.set({ kind: err.unreachable ? 'unreachable' : 'failed', message: err.message, choice, ofOtherVersion });
     } finally {
       clearTimeout(slow);
       if (!replaced()) {
@@ -171,9 +179,13 @@ export class Results {
     });
   }
 
-  /** Whether the data was made up when this phone last loaded any: for an entry saved before anything has loaded. */
-  async wasMadeUp(): Promise<boolean | null> {
-    return this.madeUp() ?? (await keptFigures(this.#chosen())).newest?.answer.madeUp ?? null;
+  /**
+   * Whether what this phone last loaded was the player's own sheet: for an entry saved before the
+   * page shows anything. Had it been made-up data, that would say nothing of the entry: the app
+   * goes from there to the own sheet, and the player saw neither when they typed it.
+   */
+  async lastLoadedOwn(): Promise<boolean> {
+    return (await keptFigures(this.#chosen())).newest?.answer.madeUp === false;
   }
 
   /** Notes which kind of data the sheet holds, and takes figures of the other kind off the screen. */

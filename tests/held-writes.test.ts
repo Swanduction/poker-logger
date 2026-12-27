@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApi } from '../src/server/api.ts';
 import type { ErrorBody } from '../src/server/answers.ts';
 import { createGoogleSheet } from '../src/sheet/google.ts';
-import { createStandIn, madeUpKeyFile, SHEET_ID, type StandIn, type StandInFailure } from './google-stand-in.ts';
+import { createStandIn, entered, madeUpKeyFile, SHEET_ID, type StandIn, type StandInFailure } from './google-stand-in.ts';
 
 const SECOND = 1000;
 /** What the phone waits for an answer before it says that a save may have been saved. */
@@ -61,11 +61,7 @@ async function answered(asked: Asked): Promise<Answer> {
 
 const call = async (method: string, path: string, body?: object) => answered(ask(method, path, body));
 const sentTo = (kind: 'read' | 'write') => standIn.sent.filter((s) => s.call === kind).length;
-const typed = (tab: number, row: number, columns: number) =>
-  Array.from({ length: columns }, (_, i) => {
-    const value = standIn.tabs[tab]!.cells[row - 1]?.[i]?.userEnteredValue;
-    return value?.formulaValue ?? value?.numberValue ?? null;
-  });
+const typed = (tab: number, row: number, columns: number) => entered(standIn, tab, row, columns);
 
 const session = { date: '2025-01-05', hours: 4.5, resultCents: -12345 };
 const transfer = { date: '2025-01-05', amountCents: -30050 };

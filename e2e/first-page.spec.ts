@@ -25,6 +25,7 @@ test('The Sessions list shows Sessions newest first, with date, hours and Result
   await page.goto('/');
   await open(page, 'Sessions');
 
+  await expect(page.getByRole('heading', { name: 'Sessions', exact: true })).toBeVisible();
   await expect(sessionList(page)).toBeVisible();
   expect(await cells(sessionList(page))).toEqual([
     ['Feb 14, 2026', '8', '−$410'],

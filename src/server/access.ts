@@ -5,7 +5,7 @@
 // because the server listens on 127.0.0.1 alone
 // (docs/adr/0002-hosted-on-the-players-pc-through-tailscale.md).
 import type { RequestListener } from 'node:http';
-import type { Context, MiddlewareHandler } from 'hono';
+import type { MiddlewareHandler } from 'hono';
 
 /** The header Tailscale Serve puts the signed-in account in, replacing any a client sent. */
 const LOGIN_HEADER = 'tailscale-user-login';
@@ -45,11 +45,6 @@ export const requireOwnOrigin: MiddlewareHandler = async (c, next) => {
   }
   await next();
 };
-
-/** The answer to anyone but the player, for a test to give. */
-export function refuseAccess(c: Context): Response {
-  return c.text(REFUSED, 403);
-}
 
 function isOwnOrigin(origin: string | undefined, host: string | undefined): boolean {
   if (origin === undefined || host === undefined || !URL.canParse(origin)) return false;

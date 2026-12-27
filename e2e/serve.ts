@@ -8,7 +8,6 @@
 // request routing, which a service worker bypasses.
 import { test as base } from '@playwright/test';
 import type { HonoRequest, MiddlewareHandler } from 'hono';
-import { refuseAccess } from '../src/server/access.ts';
 import { startServer, type RunningServer } from '../src/server/server.ts';
 import { createFakeSheet, type FakeSeed, type FakeSheet } from '../src/sheet/fake.ts';
 
@@ -27,8 +26,10 @@ export interface App {
   requests: { method: string; path: string }[];
   /** Refuses access from now on, as to someone else's account. */
   refuseAccess(): void;
-  /** Answers these requests (default: all) with 502, or another of Tailscale's, from now on, as it does when the app is down. */
-  answer502(which?: Which, status?: 502 | 503 | 504): void;
+  /** Answers these requests (default: all) with 502 from now on, as Tailscale does when the app is down. */
+  answer502(which?: Which): void;
+  /** The same with any status Tailscale gives when the app, or the PC, isn't there. */
+  answerAway(status: 502 | 503 | 504, which?: Which): void;
   /** Leaves these requests (default: all) unanswered from now on, as when the PC is asleep. */
   leaveUnanswered(which?: Which): void;
   /**
@@ -36,7 +37,7 @@ export interface App {
    * until its `release()`, as on a slow connection. Gives the held answers, oldest first.
    */
   holdAnswers(which?: Which): { release(): void }[];
-  /** Ends whichever of the four above is on. A request already left unanswered or held stays so. */
+  /** Ends whichever of the five above is on. A request already left unanswered or held stays so. */
   answerNormally(): void;
   /** Stops the server, dropping its connections. */
   stop(): Promise<void>;
@@ -76,15 +77,17 @@ export const test = base.extend<{ app: App; seed: FakeSeed }>({
       await server?.close();
       server = null;
     };
+    const answerAway: App['answerAway'] = (status, which = '/') =>
+      troubleFor(which, async () => new Response('Not from the app', { status }));
     await use({
       url,
       sheet,
       requests,
       refuseAccess: () => {
-        trouble = async (c) => refuseAccess(c);
+        trouble = async (c) => c.text('Access refused', 403);
       },
-      answer502: (which = '/', status = 502) =>
-        troubleFor(which, async () => new Response('Not from the app', { status })),
+      answer502: (which) => answerAway(502, which),
+      answerAway,
       leaveUnanswered: (which = '/') => troubleFor(which, () => new Promise(() => {})),
       holdAnswers: (which = '/') => {
         const held: { release(): void }[] = [];

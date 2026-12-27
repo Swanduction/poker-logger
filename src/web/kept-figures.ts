@@ -30,11 +30,22 @@ export async function keepFigures(loaded: Loaded): Promise<void> {
   }).catch(() => {});
 }
 
-/** The last answer for `choice`, and the last for any, whose lists hold everything. */
-export async function keptFigures(choice: PeriodChoice): Promise<{ chosen: Loaded | null; newest: Loaded | null }> {
-  const all = await inStore('figures', 'readonly', allKept).catch(() => []);
-  return { chosen: all.find((k) => keyOf(k.choice) === keyOf(choice)) ?? null, newest: all[0] ?? null };
+interface Found {
+  /** The last answer for the choice asked for. */
+  chosen: Loaded | null;
+  /** The last for any, whose lists hold everything. */
+  newest: Loaded | null;
+  /** Whether there is one for that choice, but of another build's shape. */
+  ofOtherVersion: boolean;
 }
+
+export const keptFigures = (choice: PeriodChoice): Promise<Found> =>
+  inStore('figures', 'readonly', async (store) => {
+    const all = await allKept(store);
+    const chosen = all.find((k) => keyOf(k.choice) === keyOf(choice)) ?? null;
+    const ofOtherVersion = chosen === null && (await answerTo(store.count(keyOf(choice)))) > 0;
+    return { chosen, newest: all[0] ?? null, ofOtherVersion };
+  }).catch(() => ({ chosen: null, newest: null, ofOtherVersion: false }));
 
 export async function forgetFigures(): Promise<void> {
   await inStore('figures', 'readwrite', (store) => answerTo(store.clear())).catch(() => {});

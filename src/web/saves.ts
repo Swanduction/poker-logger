@@ -13,11 +13,15 @@ import { effect, inject, Injectable, signal } from '@angular/core';
 import { ApiError } from './api.ts';
 import { Draft, type DraftState } from './draft.ts';
 import { entryOf, KINDS, sameEntry, type Entry, type EntryKind, type RowEntry } from './entry-kinds.ts';
+import { OnScreen } from './on-screen.ts';
 import { todayOnPhone } from './periods.ts';
 import { Results } from './results.ts';
 import { Tries, type Begun, type Sending, type Sent, type Try, type NotSaved } from './tries.ts';
 
 type Changed = Extract<DraftState, { kind: 'changed' }>;
+
+/** What the page asks before it sends: is it another one than the matching rows, or is it for the sheet on screen? */
+export type Question = 'matching' | 'which-sheet';
 
 /** How a save ended. `not-noted`: the phone couldn't store that it was starting, so nothing was sent. */
 type Outcome = { kind: 'saved' } | Changed | NotSaved | { kind: 'not-noted' };
@@ -49,6 +53,7 @@ export function viewBehind(address: string): 'figures' | 'sessions' | 'transfers
 export class Saves {
   readonly #results = inject(Results);
   readonly #tries = inject(Tries);
+  readonly #onScreen = inject(OnScreen);
   readonly #open = signal<Draft | null>(null);
   readonly #notices = signal<Notice[]>([]);
   /** The edits whose form was left while saving, by address: opened again, it is the same form. */
@@ -63,10 +68,16 @@ export class Saves {
   constructor() {
     this.#tries.onSavedElsewhere = () => void this.#results.loadAfterSave();
     // A form is for the sheet the app showed when it was opened, or showed first after that.
+    // Not that of an entry saved before then: the player is asked.
     effect(() => {
       const draft = this.#open();
       const madeUp = this.#results.madeUp();
-      if (draft !== null) draft.madeUp ??= madeUp;
+      if (draft === null || madeUp === null) return;
+      if (!draft.unsaid) draft.madeUp ??= madeUp;
+      // The sheet on screen isn't the one that was searched, or needn't be the one it is for.
+      if (draft.seen !== null && draft.madeUp !== madeUp && draft.state().kind === 'matching') {
+        draft.state.set({ kind: 'which-sheet', entry: draft.seen });
+      }
     });
     // Another page may see to the Unsaved Entry that this one has open.
     effect(() => {
@@ -106,19 +117,22 @@ export class Saves {
 
   /** The player changed something in a form, so an answer about its old values no longer holds. */
   changed(draft: Draft): void {
+    if (this.#onScreen.drawn === true) draft.overMadeUp = true;
     const { kind } = draft.state();
-    if (kind === 'invalid' || kind === 'matching') draft.state.set({ kind: 'typing' });
+    if (kind === 'invalid' || kind === 'matching' || kind === 'which-sheet') draft.state.set({ kind: 'typing' });
   }
 
   /**
-   * Saves what a form holds. `confirmed` is the player's answer when the form asks whether
-   * to add it though a row matches. Every other save, a second try included, is checked by
-   * the sheet from the start. An edit whose row had changed is never sent again: the player
-   * opens the entry afresh from the list.
+   * Saves what a form holds. `yes` is the question of the form that the player says yes to:
+   * whether to add it though a row matches, or whether it is for the sheet on screen. Every save
+   * but a yes to the first, a second try included, is checked by the sheet from the start. An
+   * edit whose row had changed is never sent again: the player opens the entry afresh from the
+   * list.
    */
-  async save(draft: Draft, { confirmed = false } = {}): Promise<void> {
+  async save(draft: Draft, yes: Question | null = null): Promise<void> {
     const asked = draft.state();
     if (['saving', 'changed', 'gone'].includes(asked.kind)) return; // a double tap, or done for
+    if (yes !== null && yes !== asked.kind) return; // a yes to a question that is gone
     const read = draft.read(todayOnPhone());
     if (!read.ok) {
       draft.state.set({ kind: 'invalid', faults: read.faults });
@@ -126,27 +140,58 @@ export class Saves {
     }
     const { entry } = read;
     const { editing, id, seen } = draft;
-    const addAnyway = confirmed && asked.kind === 'matching';
     const typed = editing === null ? draft.typed() : null;
+    if (!draft.unsaid) draft.madeUp ??= this.#results.madeUp();
+    const sheet = this.#sheetFor({ madeUp: draft.madeUp, overMadeUp: draft.overMadeUp, said: this.saidOf(draft) }, yes);
+    if (sheet === 'ask') {
+      if (yes !== 'matching') draft.state.set({ kind: 'which-sheet', entry });
+      return;
+    }
+    if (yes === 'which-sheet') draft.overMadeUp = false;
+    draft.madeUp = sheet;
     draft.state.set({ kind: 'saving', entry });
-    // With nothing loaded yet, it is for the sheet this phone last showed, if any.
-    const madeUp = (draft.madeUp ??= await this.#results.wasMadeUp());
-    const ended = await this.#send({ id, entry, row: editing?.value.row ?? null, madeUp, typed, seen, addAnyway }, editing, () => {
+    if (draft.madeUp === null && !draft.unsaid) {
+      draft.unsaid = true; // before the wait, so that what loads meanwhile doesn't say it
+      if (await this.#results.lastLoadedOwn()) draft.madeUp = false;
+    }
+    const { madeUp } = draft;
+    const what = { id, entry, row: editing?.value.row ?? null, madeUp, typed, seen, addAnyway: yes === 'matching' };
+    const ended = await this.#send(what, editing, () => {
       if (editing === null) draft.seen = entry;
     });
     this.#endOf(draft, entry, ended);
   }
 
-  /**
-   * Sends an Unsaved Entry again. `addAnyway` is the player's answer when it is asked about rows
-   * that match; `forShown`, when it is asked whether an entry that doesn't say is for the sheet
-   * the app shows now.
-   */
-  async retry(entry: Try, { addAnyway = false, forShown = false } = {}): Promise<void> {
+  /** Sends an Unsaved Entry again. `yes` is the question of its notice that the player says yes to. */
+  async retry(entry: Try, yes: Question | null = null): Promise<void> {
     if (this.underWay(entry.id)) return; // a double tap
-    const madeUp = entry.madeUp ?? (forShown ? this.#results.madeUp() : null);
-    const ended = await this.#send({ ...entry, madeUp, seen: entry.entry, addAnyway }, null);
+    const madeUp = this.#sheetFor({ madeUp: entry.madeUp, said: entry.madeUp, overMadeUp: false }, yes);
+    if (madeUp === 'ask') return; // as its notice does, once redrawn
+    const ended = await this.#send({ ...entry, madeUp, seen: entry.entry, addAnyway: yes === 'matching' }, null);
     if (ended?.outcome.kind === 'not-noted') this.#notice({ ...entry, outcome: ended.outcome });
+  }
+
+  /** Which sheet a form's entry is known to be for, whatever is typed in it: its row's, or what is stored of it. */
+  saidOf({ id, editing, madeUp }: Draft): boolean | null {
+    return editing === null ? (this.#tries.of(id)?.madeUp ?? null) : madeUp;
+  }
+
+  /**
+   * The one rule of which sheet something is sent for: the one the player was looking at when
+   * they typed it, or when they began the press that says yes. `ask`: nothing may be sent, as
+   * only their yes can tell. Null: it is sent without a word of the sheet, as nothing is on
+   * screen yet; that reaches made-up data only.
+   *
+   * What is stored of an entry (`said`) is never changed by a yes. Tries.begin holds to that
+   * too, for what another page has stored meanwhile.
+   */
+  #sheetFor({ madeUp, said, overMadeUp }: Pick<Draft, 'madeUp' | 'overMadeUp'> & { said: boolean | null }, yes: Question | null): boolean | null | 'ask' {
+    const shown = this.#results.madeUp();
+    if (yes !== null && !this.#onScreen.steady()) return 'ask';
+    if (yes === 'which-sheet') return shown !== null && (said ?? shown) === shown ? shown : 'ask';
+    if (yes === 'matching') return shown === null || shown === madeUp ? madeUp : 'ask';
+    const unsure = madeUp === null ? shown !== null : !madeUp && overMadeUp;
+    return unsure ? 'ask' : madeUp;
   }
 
   /** Leaves the form on screen for the view behind it: after an add, the first screen. */

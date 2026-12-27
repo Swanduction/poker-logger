@@ -2,12 +2,12 @@
 // saving it are the Draft's; Saves does the saving.
 import { afterNextRender, Component, computed, ElementRef, inject, Injector, input, linkedSignal } from '@angular/core';
 import { DateField } from './date-field.ts';
-import type { Draft, DraftState, FormField } from './draft.ts';
+import type { Draft, FormField } from './draft.ts';
 import { describeEntry, KINDS } from './entry-kinds.ts';
 import { formatMoney, formatTimes } from './format.ts';
 import { Results } from './results.ts';
-import { Saves } from './saves.ts';
-import { OVERSHADOWED, Tries, VERDICTS } from './tries.ts';
+import { Saves, type Question } from './saves.ts';
+import { OVERSHADOWED, sheetName, sheetQuestion, Tries, VERDICTS } from './tries.ts';
 import { TypedField } from './typed-field.ts';
 
 @Component({
@@ -113,8 +113,11 @@ import { TypedField } from './typed-field.ts';
                 }
               </p>
             }
+            @case ('which-sheet') {
+              <p>{{ describe(outcome.entry) }}. {{ askable() ? sheetQuestion(outcome.entry, results.madeUp()!) : otherSheet() }}</p>
+            }
             @case ('gone') {
-              <p>Nothing was sent from here: this entry was saved, discarded or changed in another window of the app.</p>
+              <p>Nothing was sent from here now: this entry was saved, discarded or changed in another window of the app.</p>
             }
           }
         </div>
@@ -130,13 +133,19 @@ import { TypedField } from './typed-field.ts';
             <button type="button" (click)="saves.dontSave(draft())">Yes, discard it</button>
             <button type="button" (click)="discarding.set(false)">Keep it</button>
           } @else {
-            <button type="button" class="main-action" (click)="save(true)">Save anyway</button>
+            <button type="button" class="main-action" (click)="save('matching')">Save anyway</button>
             <button type="button" (click)="dontSave()">Don’t save</button>
           }
         } @else if (over()) {
           <button type="button" class="main-action" (click)="saves.close()">{{ outcome()?.kind === 'gone' ? 'Back' : 'Back to the list' }}</button>
         } @else {
-          <button type="submit" class="main-action" [disabled]="saving()">{{ saving() ? 'Saving…' : 'Save' }}</button>
+          @if (outcome()?.kind === 'which-sheet') {
+            @if (askable()) {
+              <button type="button" class="main-action" (click)="save('which-sheet')">Yes, save it</button>
+            }
+          } @else {
+            <button type="submit" class="main-action" [disabled]="saving()">{{ saving() ? 'Saving…' : 'Save' }}</button>
+          }
           <button type="button" (click)="saves.close()">{{ saving() ? 'Close' : 'Cancel' }}</button>
         }
       </div>
@@ -163,10 +172,13 @@ export class EntryForm {
   /** The state, when it is one the player must answer or know about. */
   protected readonly outcome = computed(() => {
     const state = this.draft().state();
-    return ['matching', 'changed', 'failed', 'gone'].includes(state.kind)
-      ? (state as Extract<DraftState, { kind: 'matching' | 'changed' | 'failed' | 'gone' }>)
-      : null;
+    return state.kind === 'typing' || state.kind === 'invalid' || state.kind === 'saving' ? null : state;
   });
+  /** Whether the entry can be for the sheet on screen: not when it is known to be for the other. */
+  protected readonly askable = computed(() => [null, this.results.madeUp()].includes(this.saves.saidOf(this.draft())));
+  protected readonly otherSheet = computed(
+    () => `This ${this.noun()} is for ${sheetName(!this.results.madeUp())}, and the app now shows ${sheetName(!!this.results.madeUp())}, so it can’t be sent from here now.`,
+  );
   protected readonly verdict = computed(() => {
     const state = this.draft().state();
     if (state.kind !== 'failed') return null;
@@ -175,7 +187,7 @@ export class EntryForm {
     return this.tries.verdict(this.draft().id, { entry: state.entry, madeUp: this.draft().madeUp });
   });
   /** Whether the player is asked if the Unsaved Entry may go. Changing the entry takes the question away. */
-  protected readonly discarding = linkedSignal(() => this.draft().state() === null);
+  protected readonly discarding = linkedSignal({ source: () => this.draft().state(), computation: () => false });
   /** The row, or the Unsaved Entry, isn't what it was, so this form can only be left. */
   protected readonly over = computed(() => ['changed', 'gone'].includes(this.draft().state().kind));
   protected readonly workedOut = computed(() => {
@@ -187,6 +199,7 @@ export class EntryForm {
   protected readonly times = formatTimes;
   protected readonly words = VERDICTS;
   protected readonly overshadowed = OVERSHADOWED;
+  protected readonly sheetQuestion = sheetQuestion;
 
   protected fault(field: FormField): string | null {
     const state = this.draft().state();
@@ -199,8 +212,8 @@ export class EntryForm {
     else this.saves.dontSave(this.draft());
   }
 
-  protected save(confirmed = false): void {
-    void this.saves.save(this.draft(), { confirmed });
+  protected save(yes: Question | null = null): void {
+    void this.saves.save(this.draft(), yes);
     if (this.draft().state().kind === 'invalid') {
       afterNextRender(() => this.#element.querySelector<HTMLElement>('[aria-invalid]')?.focus(), {
         injector: this.#injector,

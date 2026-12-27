@@ -1,7 +1,7 @@
 // Figures that may be out of date always say so, and none stay after a refusal: every way
 // they can come to be on screen, against everything that can happen next.
 import type { Page } from '@playwright/test';
-import { button, choose, field, isWrite, open, switchTo } from './reading.ts';
+import { button, changeStored, choose, comeBack, field, isLoad, open, switchTo } from './reading.ts';
 import { expect, test, type App } from './serve.ts';
 
 test.use({
@@ -12,8 +12,6 @@ test.use({
   // So that a test can refuse a save and fail the load after it: the server does one at a time.
   serviceWorkers: 'block',
 });
-
-const isLoad = ({ method, url }: Request) => !isWrite({ method }) && new URL(url).pathname.startsWith('/api');
 
 /** Does `what`, and waits until the load that it starts has ended. */
 async function andLoad(page: Page, what: () => Promise<unknown>): Promise<void> {
@@ -173,7 +171,7 @@ test('A load that takes a while says how old the figures on screen are, until it
   await page.clock.install({ time: new Date('2026-12-26T19:00:00Z') });
   await andLoad(page, () => page.goto('/'));
   const held = app.holdAnswers(isLoad);
-  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await comeBack(page);
   await expect.poll(() => held.length).toBe(1);
   const note = page.getByText('Checking your sheet for changes. What is shown was loaded on Dec 26, 2026, 12:00 PM.');
   await page.clock.runFor(2_000);
@@ -219,6 +217,28 @@ test('A fault in the page’s own code while loading is told, with a way to try 
   await expect(page.getByRole('alert')).toContainText('All time could not be loaded. Something went wrong in the app.');
   await page.unrouteAll();
   await andLoad(page, () => button(page, 'Try again').click());
+  await expect.poll(() => shown(page)).toBe('current');
+});
+
+test('Figures kept by another version of the app are not shown, nor said to have never been loaded', async ({ page, app }) => {
+  await andLoad(page, () => page.goto('/'));
+  await changeStored(page, 'figures', { shape: 1, answer: { made: 'otherwise' } });
+  app.answer502('/api');
+  await andLoad(page, () => page.reload());
+  const error = page.locator('.load-error');
+  await expect(error).toContainText('All time was kept on this phone by another version of the app');
+  await expect(error).not.toContainText('never loaded');
+  expect(await shown(page)).toBe('none');
+  await open(page, 'Sessions');
+  await expect(error).not.toContainText('never loaded');
+  expect(await shown(page)).toBe('none');
+
+  // One that really was never loaded still says so.
+  await open(page, 'Figures');
+  await andLoad(page, () => choose(page, 'This year'));
+  await expect(error).toContainText('This year was never loaded on this phone');
+  app.answerNormally();
+  await andLoad(page, () => choose(page, 'All time'));
   await expect.poll(() => shown(page)).toBe('current');
 });
 

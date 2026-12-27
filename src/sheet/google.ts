@@ -132,14 +132,14 @@ export function createGoogleSheet(options: GoogleApiOptions): ResultsSheet {
     to: T,
     { signal }: WriteOptions = {},
   ): Promise<EditOutcome<T>> {
-    const { sheetId, rows, now } = await api.reading(async (get) => {
+    const { sheetId, now } = await api.reading(async (get) => {
       // The whole column, not the one row: Google refuses a range past the tab's end.
       const found = await readTab(get, tab, TYPED_RANGE[tab], 'properties(sheetId,title),data.rowData.values.effectiveValue');
       const rows = typedRows(tab, found);
-      return { sheetId: idOf(found), rows, now: readable(rules, underHeader(rows), 2).find((r) => r.row === row) ?? null };
+      checkHeaders(tab, rows); // first: under the wrong headers the row says nothing
+      return { sheetId: idOf(found), now: readable(rules, underHeader(rows), 2).find((r) => r.row === row) ?? null };
     }, signal);
     if (now === null || !rules.same(now, expected)) return { kind: 'changed', now };
-    checkHeaders(tab, rows);
     const [was, will] = [rules.write(expected), rules.write(to)];
     const requests = googleRow(will).flatMap((cell, column) =>
       will[column] === was[column] ? [] : [writeCells(sheetId, row, [cell], column)],

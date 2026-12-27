@@ -9,7 +9,7 @@ import { describeEntry, KINDS } from './entry-kinds.ts';
 import { formatTimes } from './format.ts';
 import { Results } from './results.ts';
 import { NOT_NOTED, Saves, type Notice } from './saves.ts';
-import { OVERSHADOWED, Tries, VERDICTS, type Sent, type Try } from './tries.ts';
+import { OVERSHADOWED, sheetQuestion, Tries, VERDICTS, type Sent, type Try } from './tries.ts';
 
 @Component({
   selector: 'save-notices',
@@ -48,14 +48,14 @@ import { OVERSHADOWED, Tries, VERDICTS, type Sent, type Try } from './tries.ts';
                 @if (each.unknown) {
                   <p>Saving it again…</p>
                 }
-              } @else if (each.last?.kind === 'matching') {
+              } @else if (saysMatching(each)) {
                 <p>Your sheet already has this {{ noun(each) }}{{ times(matches(each)) }}. Is this another one?</p>
               } @else {
                 @if (reason(each); as reason) {
                   <p>{{ reason }}</p>
                 }
                 @if (asksSheet(each)) {
-                  <p>The app now shows {{ results.madeUp() ? 'made-up data' : 'your own sheet' }}. Is this {{ noun(each) }} for it?</p>
+                  <p>{{ sheetQuestion(each.entry, results.madeUp()!) }}</p>
                 } @else if (each.unknown) {
                   <p>Retry checks the sheet first.</p>
                 }
@@ -71,10 +71,10 @@ import { OVERSHADOWED, Tries, VERDICTS, type Sent, type Try } from './tries.ts';
                 </div>
               } @else {
                 <div class="actions">
-                  @if (each.last?.kind === 'matching') {
-                    <button type="button" [disabled]="busy(each)" (click)="saves.retry(each, { addAnyway: true })">Save anyway</button>
+                  @if (saysMatching(each)) {
+                    <button type="button" [disabled]="busy(each)" (click)="saves.retry(each, 'matching')">Save anyway</button>
                   } @else if (asksSheet(each)) {
-                    <button type="button" [disabled]="busy(each)" (click)="saves.retry(each, { forShown: true })">Yes, save it</button>
+                    <button type="button" [disabled]="busy(each)" (click)="saves.retry(each, 'which-sheet')">Yes, save it</button>
                   } @else {
                     <button type="button" [disabled]="busy(each)" (click)="saves.retry(each)">Retry</button>
                   }
@@ -142,6 +142,14 @@ export class SaveNotices {
     return sending || this.saves.underWay(id);
   }
 
+  /**
+   * Whether to say that the sheet has rows that match: not while another than the one searched is
+   * on screen, nor of an entry that doesn't say which sheet it is for.
+   */
+  protected saysMatching({ last, madeUp }: Try): boolean {
+    return last?.kind === 'matching' && madeUp !== null && (this.results.madeUp() ?? madeUp) === madeUp;
+  }
+
   /** Whether to ask if an entry is for the sheet the app shows: nobody knew which that was when it was saved. */
   protected asksSheet({ madeUp }: Try): boolean {
     return madeUp === null && this.results.madeUp() !== null;
@@ -172,9 +180,19 @@ export class SaveNotices {
   /** What the last answer said, and what makes this one's words uncertain. */
   protected reason(each: Try): string {
     const { id, last } = each;
-    const said = last?.kind === 'failed' ? last.message : last?.kind === 'invalid' ? last.faults.map(({ message }) => message).join(' ') : '';
+    const said =
+      last?.kind === 'failed' ? last.message
+      : last?.kind === 'invalid' ? last.faults.map(({ message }) => message).join(' ')
+      : last?.kind === 'matching' ? this.#matchedElsewhere(each)
+      : '';
     const other = this.tries.verdict(id, each) === 'overshadowed' ? OVERSHADOWED : '';
     return [said, other].filter((text) => text !== '').join(' ');
+  }
+
+  /** Of rows that match in a sheet that isn't, or needn't be, the one on screen. Without a word of its sheet, an entry reaches made-up data only. */
+  #matchedElsewhere(each: Try): string {
+    const found = `${each.madeUp === false ? 'Your own sheet' : 'The app’s made-up data'} already had this ${this.noun(each)} when it was sent.`;
+    return each.madeUp === null && this.results.madeUp() === null ? `${found} Once the app has loaded, it asks which sheet this one is for.` : found;
   }
 
   protected outcomeWords({ outcome }: Notice): string {
@@ -189,6 +207,7 @@ export class SaveNotices {
   }
 
   protected readonly times = formatTimes;
+  protected readonly sheetQuestion = sheetQuestion;
 }
 
 /** Whether an open form says itself what there is to say of a try. While it saves, it says nothing of a doubt. */

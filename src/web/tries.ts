@@ -26,8 +26,9 @@ export interface Sent {
   row: number | null;
   /**
    * Whether it is for made-up data rather than the player's own sheet. The server refuses it at
-   * the other. Null when it was saved before this phone knew which the app shows: it is sent
-   * without a word of it, which reaches made-up data only, until the player says.
+   * the other. Null when it was saved before the app showed either, unless this phone last
+   * showed the player's own: it is sent without a word of it, which reaches made-up data only,
+   * until the player says.
    */
   madeUp: boolean | null;
 }
@@ -97,6 +98,12 @@ export const VERDICTS: Record<Verdict, string> = {
 /** What the player is told besides, of a try that is `overshadowed`. */
 export const OVERSHADOWED = 'Another try with the same values may be in your sheet.';
 
+/** What the player is asked of an entry that doesn't say which sheet it is for, given what the app shows. */
+export const sheetQuestion = ({ kind }: Entry, madeUp: boolean): string =>
+  `The app now shows ${sheetName(madeUp)}. Is this ${KINDS[kind].noun} for it?`;
+
+export const sheetName = (madeUp: boolean): string => (madeUp ? 'made-up data' : 'your own sheet');
+
 /** Something kept that can't be read as a try, as text. */
 export interface Damaged {
   key: IDBValidKey;
@@ -130,8 +137,11 @@ export class Tries {
 
   /** What the storage held when last read. */
   #stored: Try[] = [];
-  /** What it refused to take, by ID: a try, or null for one that is gone. */
-  readonly #refused = new Map<string, Try | null>();
+  /**
+   * What it refused to take, by ID: a try, or null for one that is gone. `over` is the mark of the
+   * stored one it should have replaced. Once another page has changed that, theirs holds.
+   */
+  readonly #refused = new Map<string, { now: Try | null; over: string | null }>();
   /** The last thing asked of the storage: they go one at a time, so a page never steps back. */
   #turn: Promise<unknown> = Promise.resolve();
   /** The tries this page is sending, or is waiting for another page to have sent. */
@@ -212,13 +222,14 @@ export class Tries {
 
   /**
    * Stores a try before it is sent. Null, and nothing may be sent, when the entry is no longer
-   * as the player saw it: saved, discarded, changed or being sent by another page.
+   * as the player saw it: saved, discarded, changed or being sent by another page, or said there
+   * to be for another sheet than the one given here.
    *
    * Values the phone refuses are kept by this page alone (`unkept`). Rejects, though, when it
    * is a stored entry whose new try can't be noted: opened again, the app would say of it what
    * was true before.
    */
-  begin({ id, entry, row, madeUp: given, typed, seen, addAnyway }: Sending): Promise<Begun | null> {
+  begin({ id, entry, row, madeUp, typed, seen, addAnyway }: Sending): Promise<Begun | null> {
     const change: Change<Begun | null> = (all) => {
       const before = all.find((t) => t.id === id);
       const asSeen =
@@ -226,10 +237,10 @@ export class Tries {
         (before !== undefined &&
           !before.sending &&
           sameEntry(before.entry, seen) &&
+          (before.madeUp === null || before.madeUp === madeUp) &&
           (!addAnyway || before.last?.kind === 'matching'));
       if (!asSeen) return { next: [...all], result: null };
 
-      const madeUp = before?.madeUp ?? given;
       const unchanged = before !== undefined && sameEntry(before.entry, entry);
       // The same edit from an earlier form, or an entry's values given up since and typed again.
       const earlier = all.filter((t) => t !== before && t.typed === null && !t.sending && sameTry(t, { entry, row, madeUp }));
@@ -362,8 +373,8 @@ export class Tries {
         const { next, result } = change(this.#now());
         const { put, gone } = this.#toStore(next);
         this.#refused.clear();
-        for (const { id } of gone) this.#refused.set(id, null);
-        for (const t of put) this.#refused.set(t.id, t);
+        for (const { id, mark } of gone) this.#refused.set(id, { now: null, over: mark });
+        for (const t of put) this.#refused.set(t.id, { now: t, over: this.#storedMark(t.id) });
         this.#show();
         return result;
       }
@@ -386,19 +397,24 @@ export class Tries {
       damaged.push({ key: keys[i]!, text: textOf(value) });
       return [];
     });
+    for (const [id, { over }] of this.#refused) if (this.#storedMark(id) !== over) this.#refused.delete(id);
     this.#damaged.set(damaged);
     this.#unreadable.set(false);
   }
 
+  #storedMark(id: string): string | null {
+    return this.#stored.find((t) => t.id === id)?.mark ?? null;
+  }
+
   /** The tries as they are: the stored ones, and over them what the storage refused. */
   #now(): Try[] {
-    const refused = [...this.#refused.values()].filter((t) => t !== null);
+    const refused = [...this.#refused.values()].flatMap(({ now }) => now ?? []);
     return [...this.#stored.filter((t) => !this.#refused.has(t.id)), ...refused];
   }
 
   #show(): void {
     this.#all.set(this.#now().toSorted((a, b) => a.at - b.at));
-    this.#unkept.set(new Set([...this.#refused].flatMap(([id, t]) => (t === null ? [] : [id]))));
+    this.#unkept.set(new Set([...this.#refused].flatMap(([id, { now }]) => (now === null ? [] : [id]))));
   }
 }
 

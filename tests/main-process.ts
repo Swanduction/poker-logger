@@ -14,6 +14,8 @@ export interface MainProcess {
   /** Resolves with the exit code (null when a signal ended it) and everything it printed. */
   exit: Promise<{ code: number | null; output: string }>;
   kill(signal: NodeJS.Signals): void;
+  /** Resolves once it has printed `text`; never when it doesn't. */
+  printed(text: string): Promise<void>;
 }
 
 /** Runs `node src/server/main.ts <args>` with only PATH and `env` in its environment. */
@@ -41,8 +43,17 @@ export function runMain(env: Record<string, string>, args: string[] = []): MainP
     child.stderr.on('data', onData);
     void exit.then(({ code }) => reject(new Error(`main.ts exited ${code}:\n${output}`)));
   });
+  const printed = (text: string) =>
+    new Promise<void>((resolve) => {
+      const look = () => {
+        if (output.includes(text)) resolve();
+      };
+      child.stdout.on('data', look); // after onData, which adds to the output
+      child.stderr.on('data', look);
+      look();
+    });
   url.catch(() => {}); // a test awaiting only `exit` expects `url` to fail
-  return { url, exit, kill: (signal) => child.kill(signal) };
+  return { url, exit, printed, kill: (signal) => child.kill(signal) };
 }
 
 /** Whether a TCP connection to `host`:`port` opens. */

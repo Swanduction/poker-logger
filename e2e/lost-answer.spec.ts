@@ -2,7 +2,7 @@
 // any answer. One tap must still write one row, and the page must say what became of it.
 import type { Page } from '@playwright/test';
 import { droppingProxy, type DroppingProxy } from './dropping-proxy.ts';
-import { cells, figure, open } from './reading.ts';
+import { button, cells, figure, fillSession, isWrite, open, saved } from './reading.ts';
 import { expect, test, type App } from './serve.ts';
 
 test.use({ seed: { sessions: [['2025-01-10', 4, 200]] } });
@@ -15,22 +15,15 @@ test.beforeEach(async ({ page, app }) => {
 });
 test.afterEach(() => proxy.close());
 
-const save = (page: Page, name = 'Save') => page.getByRole('button', { name, exact: true }).click();
-const saved = (page: Page) => page.getByRole('status').filter({ hasText: 'Saved:' });
-
-async function fill(page: Page, result: string): Promise<void> {
-  await page.getByRole('link', { name: 'Add Session' }).click();
-  await page.getByRole('textbox', { name: 'Hours' }).fill('4');
-  await page.getByRole('radio', { name: 'Won' }).check();
-  await page.getByRole('textbox', { name: 'Result' }).fill(result);
-}
+const save = (page: Page, name = 'Save') => button(page, name).click();
+const fill = (page: Page, result: string) => fillSession(page, '4', 'Won', result);
 
 /** Checks that the browser did send the save twice, and that the sheet took one. */
 async function writtenOnce(page: Page, app: App, sentBefore: number): Promise<void> {
   await expect(saved(page)).toHaveCount(1);
   await expect(page.getByRole('alert')).toHaveCount(0);
   expect(proxy.lost).toBe(1);
-  expect(app.requests.filter(({ method }) => method !== 'GET')).toHaveLength(sentBefore + 2);
+  expect(app.requests.filter(isWrite)).toHaveLength(sentBefore + 2);
   expect(app.sheet.writes).toBe(1);
 }
 

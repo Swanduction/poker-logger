@@ -125,7 +125,8 @@ class Update:
 
     def recover(self):
         """Finishes what a killed update left undone, and gives the release that is then
-        current: the last that answered, or None when none ever did."""
+        current: the last that answered or, with the app stopped and none known to have
+        answered, the one that was current already. None when there is neither."""
         current, answered = linked_folder(self.live.current), linked_folder(self.live.answered)
         if current != answered and current is not None and self.came_up(current):
             point_link(self.live.answered, current)  # killed just before this was noted

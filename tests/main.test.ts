@@ -140,6 +140,25 @@ describe('Stopping', () => {
     await expect(fetch(url)).rejects.toThrow();
   });
 
+  it.each(['SIGINT', 'SIGTERM'] as const)('exits 0 on %s before it listens, once it could', async (signal) => {
+    // Holds the server back for a second, and says so once main.ts has got as far as waiting for it.
+    const slowToListen = `
+      import { Server } from 'node:net';
+      const { listen } = Server.prototype;
+      Server.prototype.listen = function (...args) {
+        setTimeout(() => console.log('about to listen'));
+        setTimeout(() => { console.log('listens'); listen.apply(this, args); }, 1000);
+        return this;
+      };`;
+    const main = runMain({ ...settings, NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(slowToListen)}` });
+    await main.printed('about to listen');
+
+    main.kill(signal);
+
+    const { code, output } = await main.exit;
+    expect(code, output).toBe(0);
+  });
+
   it('drops a request the sheet never answers once the grace period is over', async () => {
     const sheet = createFakeSheet();
     const server = await startServer({ sheet, access: { devLogin: true }, closeGraceMs: 50 });

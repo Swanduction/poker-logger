@@ -9,6 +9,7 @@ import { cell } from './google-cell.ts';
 import {
   ACCOUNT,
   createStandIn,
+  entered,
   madeUpKeyFile,
   SHEET_ID,
   type StandIn,
@@ -29,11 +30,6 @@ function open(standIn: StandIn = createStandIn(), keyFile = madeUpKeyFile()): Re
 }
 
 const sent = (standIn: StandIn, call: StandInCall) => standIn.sent.filter((s) => s.call === call);
-const entered = (standIn: StandIn, tab: number, row: number) =>
-  Array.from(standIn.tabs[tab]!.cells[row - 1] ?? [], (c) => {
-    const value = c?.userEnteredValue;
-    return value?.formulaValue ?? value?.numberValue ?? value?.stringValue ?? null;
-  });
 
 /** The SheetError a call ends in. */
 async function failure(call: Promise<unknown>): Promise<SheetError> {
@@ -258,8 +254,12 @@ describe('When a column was put in on the left', () => {
     const sheet = open(standIn);
 
     const was = { date: '2025-01-03', hours: 4, resultCents: 20000 };
-    expect(await sheet.editSession(2, was, session)).toEqual({ kind: 'changed', now: null });
-    expect(await sheet.editTransfer(2, { date: '2025-01-01', amountCents: 100000 }, transfer)).toEqual({ kind: 'changed', now: null });
+    const session2 = await failure(sheet.editSession(2, was, session));
+    const transfer2 = await failure(sheet.editTransfer(2, { date: '2025-01-01', amountCents: 100000 }, transfer));
+
+    expect([session2.failure, transfer2.failure]).toEqual(['did-not-happen', 'did-not-happen']);
+    expect(session2.message).toContain('"Sessions + Summary" must have "Date" in column A');
+    expect(transfer2.message).toContain('"Withdrawals/Deposits" must have "Date" in column A');
 
     expect(sent(standIn, 'write')).toEqual([]);
   });
@@ -319,6 +319,30 @@ describe('When the hours and Result columns were swapped', () => {
 
     expect(err.failure).toBe('did-not-happen');
     expect(err.message).toContain(FIX);
+    expect(sent(standIn, 'write')).toEqual([]);
+  });
+});
+
+describe('An edit of a row loaded before the columns were swapped', () => {
+  // As the page loaded them; the player swaps the columns before the edit is sent.
+  it.each([
+    [
+      'Session', 0, 1, 2, '"Duration (hrs)" in column B and "Amount" in column C',
+      (s: ResultsSheet) => s.editSession(2, { date: '2025-01-03', hours: 4, resultCents: 20000 }, session),
+    ],
+    [
+      'Transfer', 2, 0, 1, '"Date" in column A and "Amount" in column B',
+      (s: ResultsSheet) => s.editTransfer(2, { date: '2025-01-01', amountCents: 100000 }, transfer),
+    ],
+  ])('says what to fix rather than that the row has changed, after one read and no write: a %s', async (_what, tab, a, b, fix, edit) => {
+    const standIn = createStandIn([['2025-01-03', 4, 200]], [['2025-01-01', 1000]]);
+    for (const cells of standIn.tabs[tab]!.cells) if (cells) [cells[a], cells[b]] = [cells[b], cells[a]];
+
+    const err = await failure(edit(open(standIn)));
+
+    expect(err.failure).toBe('did-not-happen');
+    expect(err.message).toContain(fix);
+    expect(sent(standIn, 'read')).toHaveLength(1);
     expect(sent(standIn, 'write')).toEqual([]);
   });
 });

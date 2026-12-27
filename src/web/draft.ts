@@ -25,6 +25,8 @@ export type DraftState =
   | { kind: 'changed'; entry: Entry; now: Entry | null }
   /** `inDoubt`: it may have been saved all the same, when the answer came. Tries knows what is so since. */
   | { kind: 'failed'; entry: Entry; message: string; inDoubt: boolean }
+  /** Not sent: which sheet `entry` is for is the player's to say (`#sheetFor` in saves.ts). */
+  | { kind: 'which-sheet'; entry: Entry }
   /** The Unsaved Entry this form is for was saved, discarded or changed by another page. */
   | { kind: 'gone' };
 
@@ -68,10 +70,20 @@ export class Draft {
   readonly ofUnsaved: boolean;
   /**
    * Whether it is for made-up data: what the app showed when the form was opened, or first
-   * showed after that, or, saved before either, what this phone last showed. Null while none of
-   * them says. Once set it never changes, though the app may switch sheets meanwhile.
+   * showed after that. When `unsaid`, it is what the player answered; or the player's own sheet
+   * without asking, for a form saved before the app showed any sheet on a phone that last loaded
+   * that one (Saves.save). Null until one of these says. The app may show the other sheet
+   * meanwhile: only the player's answer changes it then.
    */
   madeUp: boolean | null = null;
+  /**
+   * Whether it was saved before the app showed any sheet, in this form or before it was opened, so
+   * that what the app shows later doesn't say which sheet it is for. While `madeUp` is null too,
+   * only the player can.
+   */
+  unsaid = false;
+  /** Whether any of it was typed while the page showed made-up data, since the player last said which sheet it is for. */
+  overMadeUp = false;
   /** The address that opens this form: `#add-session`, `#edit-transfer-3`, `#unsaved-<id>`. */
   readonly address: string;
   readonly kind: EntryKind;
@@ -112,6 +124,7 @@ export class Draft {
       const { entry, typed, madeUp } = start.unsaved;
       this.seen = entry;
       this.madeUp = madeUp;
+      this.unsaid = madeUp === null;
       this.date.set(typed.date);
       this.hours.set(typed.hours);
       this.amount.set(typed.amount);

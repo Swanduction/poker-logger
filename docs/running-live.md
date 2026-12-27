@@ -80,7 +80,8 @@ Then open it on the phone. "Made-up data" is gone, and the all-time Profit, hour
 
 Good to know:
 
-- An entry you made while trying the app out can't reach your sheet: **Retry** says why, and you can discard it.
+- An entry you made while the app showed made-up data can't reach your sheet: **Retry** says why, and you can discard it.
+- An entry you saved before the app had loaded anything doesn't say which sheet it is for. If the phone still holds it, the app asks whether it is for your own sheet, also when you edit it. Tap **Yes, save it** only if it is real; otherwise discard it.
 - You can go on typing in the sheet yourself, but not while a save is under way. Something typed in the same cell in that moment can be overwritten, by a new row or by a correction. After a save with no answer, the moment lasts three minutes.
 
 To go back to made-up data, set `POKER_LOGGER_SHEET=fake` again and restart the app. The other two settings may stay. Your sheet keeps everything that was saved.

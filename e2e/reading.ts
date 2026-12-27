@@ -47,6 +47,35 @@ export const LOST = 'Dec 26, 2026, 4.5 hours, −$150';
 
 /** Whether a request adds or edits. */
 export const isWrite = ({ method }: { method: string }): boolean => method !== 'GET';
+/** Whether a request loads the figures. */
+export const isLoad = ({ method, url }: Request): boolean => !isWrite({ method }) && new URL(url).pathname.startsWith('/api');
+
+/** Loads the figures afresh, as when the player comes back to the app. */
+export const comeBack = (page: Page): Promise<unknown> =>
+  page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+
+/** Changes these fields of everything the phone keeps in `store`, as another version of the app might have; undefined takes one out. */
+export const changeStored = (page: Page, store: 'tries' | 'figures', fields: Record<string, unknown>): Promise<void> =>
+  page.evaluate(
+    ({ store, fields }) =>
+      new Promise<void>((resolve, reject) => {
+        const asked = indexedDB.open('poker-logger');
+        asked.onerror = () => reject(asked.error);
+        asked.onsuccess = () => {
+          const transaction = asked.result.transaction(store, 'readwrite');
+          transaction.objectStore(store).openCursor().onsuccess = ({ target }) => {
+            const cursor = (target as IDBRequest<IDBCursorWithValue | null>).result;
+            if (cursor === null) return;
+            const all = Object.entries({ ...cursor.value, ...fields });
+            cursor.update(Object.fromEntries(all.filter(([, value]) => value !== undefined)));
+            cursor.continue();
+          };
+          transaction.oncomplete = () => resolve(asked.result.close());
+          transaction.onabort = () => reject(transaction.error);
+        };
+      }),
+    { store, fields },
+  );
 
 /** The server starts again with the other kind of sheet, as after the switch to the player's own. The page isn't told. */
 export async function switchTo(app: App, { madeUp }: { madeUp: boolean }): Promise<void> {

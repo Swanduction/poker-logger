@@ -6,7 +6,7 @@ import { SheetError } from '../sheet/index.ts';
 
 /** How long an answer is kept for a repeat. The browser sends one as soon as the connection dies. */
 const KEPT_MS = 10 * 60_000;
-/** The latest a write may begin after it was asked for: what is left is enough to read the sheet once. */
+/** The latest a write may begin after it was asked for: what is left is enough for a usual read of the sheet. */
 const BEGIN_WITHIN_MS = 14_000;
 /** The latest anything of it may be sent to be written. */
 const SEND_WITHIN_MS = 17_000;
