@@ -10,5 +10,6 @@ export default defineConfig({
   test: {
     maxWorkers: 4,
     include: ['tests/**/*.test.ts'],
+    setupFiles: ['./tests/no-outside-network.ts'],
   },
 });

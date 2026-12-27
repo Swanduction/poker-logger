@@ -36,6 +36,18 @@ describe('Starting', () => {
   });
 });
 
+describe('With POKER_LOGGER_SHEET=google', () => {
+  it('starts, uses that sheet and no other, and says what to fix when the key is missing', async () => {
+    const google = { POKER_LOGGER_SHEET: 'google', POKER_LOGGER_SHEET_ID: 'made-up-id', POKER_LOGGER_GOOGLE_KEY_FILE: '/nowhere/key.json' };
+    const url = await runMain({ ...settings, ...google }).url;
+
+    const res = await fetch(`${url}/api/results`, { headers: { 'tailscale-user-login': LOGIN } });
+
+    expect(res.status).toBe(500);
+    expect(await res.json()).toMatchObject({ madeUp: false, error: expect.stringContaining('POKER_LOGGER_GOOGLE_KEY_FILE') });
+  });
+});
+
 describe('Refusing to start', () => {
   it('without POKER_LOGGER_LOGIN', async () => {
     expect(await refusal({ POKER_LOGGER_PORT: '0' })).toContain('POKER_LOGGER_LOGIN is not set');
@@ -64,9 +76,10 @@ describe('Refusing to start', () => {
     expect(output).toContain('excel');
   });
 
-  it('when POKER_LOGGER_SHEET is google, which is not built yet', async () => {
-    const output = await refusal({ ...settings, POKER_LOGGER_SHEET: 'google' });
-    expect(output).toContain('POKER_LOGGER_SHEET=google is not built yet');
+  it('when POKER_LOGGER_SHEET is google without its two settings', async () => {
+    const google = { ...settings, POKER_LOGGER_SHEET: 'google' };
+    expect(await refusal({ ...google, POKER_LOGGER_GOOGLE_KEY_FILE: '/key.json' })).toContain('needs POKER_LOGGER_SHEET_ID');
+    expect(await refusal({ ...google, POKER_LOGGER_SHEET_ID: 'made-up-id' })).toContain('needs POKER_LOGGER_GOOGLE_KEY_FILE');
   });
 
   it.each(['abc', '-1', '65536', '43.5'])('when POKER_LOGGER_PORT is %s, not a port', async (port) => {

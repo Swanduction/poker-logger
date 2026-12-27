@@ -76,6 +76,11 @@ export type EditOutcome<T> =
  * The player's sheet. Every call goes to the sheet afresh: nothing is remembered
  * between calls. Every call rejects with a SheetError when the sheet can't be reached
  * or refuses.
+ *
+ * Every call settles, whatever the sheet does: the server makes writes wait their turn, so
+ * one that never settled would block all the later ones. Google's settle within 16 seconds
+ * for all the reading, sign-in included, and 15 more for a write. Only the fake can be held
+ * open for longer, by a test.
  */
 export interface ResultsSheet {
   /** True when the rows are invented, so the page can say so. */

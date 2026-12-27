@@ -5,7 +5,7 @@
 - **What**: a private, phone-first web app where one player sees and logs their live poker results. The player's Google Sheet is the only database.
 - **Done looks like**: the player can do it on their phone in a few taps, the figures are right to the cent, and the sheet still works without the app.
 - **Layout**:
-  - `src/sheet/`: the only code that knows tabs, columns and Google. `index.ts` is its interface, `rows.ts` the rules for a readable row, `fake.ts` the in-memory sheet that development and tests use.
+  - `src/sheet/`: the only code that knows tabs, columns and Google. `index.ts` is its interface, `rows.ts` the rules for a readable row, `fake.ts` the in-memory sheet that development and tests use, `google.ts` the real one, `google-api.ts` Google's sign-in, time limits and failures.
   - `src/entries/`: what makes a Session or Transfer one that can be saved. The page and the server both check with it; rows already in the sheet follow the looser `src/sheet/rows.ts`.
   - `src/stats/`: every figure, pure. The page only formats them.
   - `src/server/main.ts` is the only file that reads settings; `access.ts` decides who gets in; `answers.ts` holds the types the server and the page share.
@@ -17,6 +17,7 @@
 - **Start**: `POKER_LOGGER_DEV_LOGIN=1 pnpm start`, then open http://127.0.0.1:4300. It uses the fake sheet; `POKER_LOGGER_PORT` picks another port.
 - **Smoke test**: open the page at phone width. It shows "Made-up data", an all-time Profit of $3,005 and its graph. Tap Sessions: the list starts with Dec 12, 2026 and a Result of $655.
 - **Browser tests**: `pnpm e2e` (CI-only in `scripts/check`).
+- **Tests on the real Google**: `pnpm test:google`, when `src/sheet/` changes; never part of `scripts/check`. It writes to the player's test copy, named in `~/.config/poker-logger/test.env`, and puts it back. The copy holds real results: never print a value from it. After a run cut short, run it again: it undoes first.
 - **The player's live app**: `docs/running-live.md`. It is theirs: an agent that runs `scripts/live/` sets all four place variables in `scripts/live/live.py` to throwaway ones.
 
 <!-- starter:begin -->

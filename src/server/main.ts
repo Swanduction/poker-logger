@@ -6,6 +6,7 @@
 // Its one argument, --live, is how the live service starts it (scripts/live/install). It
 // is an argument so that nothing in the live settings file can turn it off.
 import { createFakeSheet } from '../sheet/fake.ts';
+import { createGoogleSheet } from '../sheet/google.ts';
 import type { ResultsSheet } from '../sheet/index.ts';
 import { MADE_UP } from '../sheet/made-up.ts';
 import type { Access } from './access.ts';
@@ -74,12 +75,33 @@ function readAccess(env: Environment, sheetKind: 'fake' | 'google', live: boolea
   return { login, devLogin: devLogin === '1' };
 }
 
-function openSheet(kind: 'fake' | 'google'): ResultsSheet {
+/**
+ * POKER_LOGGER_SHEET_ID and POKER_LOGGER_GOOGLE_KEY_FILE: the Google sheet, and the key of
+ * the service account it is shared with. Whether they work shows when the page first reads
+ * the sheet, so that a moment without internet doesn't stop the app from starting.
+ */
+function readGoogleSettings(env: Environment): { sheetId: string; keyFile: string } {
+  const sheetId = setting(env, 'POKER_LOGGER_SHEET_ID');
+  const keyFile = setting(env, 'POKER_LOGGER_GOOGLE_KEY_FILE');
+  if (sheetId === undefined) {
+    throw new CannotStart(
+      'POKER_LOGGER_SHEET=google needs POKER_LOGGER_SHEET_ID, the part of the sheet\'s address between /d/ and /edit.',
+    );
+  }
+  if (keyFile === undefined) {
+    throw new CannotStart(
+      "POKER_LOGGER_SHEET=google needs POKER_LOGGER_GOOGLE_KEY_FILE, the path of the service account's JSON key.",
+    );
+  }
+  return { sheetId, keyFile };
+}
+
+function openSheet(kind: 'fake' | 'google', env: Environment): ResultsSheet {
   switch (kind) {
     case 'fake':
       return createFakeSheet(MADE_UP);
     case 'google':
-      throw new CannotStart('POKER_LOGGER_SHEET=google is not built yet.');
+      return createGoogleSheet(readGoogleSettings(env));
   }
 }
 
@@ -88,7 +110,7 @@ async function start(env: Environment, args: string[]): Promise<RunningServer> {
   const port = readPort(env);
   const sheetKind = readSheetKind(env);
   const access = readAccess(env, sheetKind, live);
-  const sheet = openSheet(sheetKind);
+  const sheet = openSheet(sheetKind, env);
   try {
     return await startServer({ sheet, access, port });
   } catch (err) {
