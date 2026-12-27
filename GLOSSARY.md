@@ -34,6 +34,9 @@ The share of **Sessions** with a **Result** above zero. A Session that broke eve
 **Last-1,000-Hours Rate**:
 The **Hourly Rate** over the latest **Sessions** that add up to 1,000 hours or, where one straddles that line, just over. It exists only once more than 1,000 hours are played.
 
+**Entry**:
+A **Session** or a **Transfer**, where it doesn't matter which: what the player adds or edits.
+
 **Matching Row**:
 A row that already holds exactly the values about to be added: the same date, hours and **Result** for a **Session**, or the same date and amount for a **Transfer**.
 

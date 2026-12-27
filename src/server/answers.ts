@@ -1,7 +1,10 @@
 // What the HTTP API answers with, for the server and the page alike. Types only: the
 // page imports them, and must never pull server code into its bundle.
+import type { EntryFault } from '../entries/index.ts';
 import type { InRow, Session, SheetContents } from '../sheet/index.ts';
 import type { Stats } from '../stats/index.ts';
+
+export type { EntryFault } from '../entries/index.ts';
 
 /**
  * `GET /api/results?from=&to=`: everything the sheet holds now, and the figures for the
@@ -18,11 +21,31 @@ export interface ResultsAnswer extends Omit<SheetContents, 'sessions'> {
   madeUp: boolean;
 }
 
+/**
+ * What `POST /api/sessions` and `POST /api/transfers` take. They answer with the sheet's
+ * AddOutcome: added, or not written because rows match. `addAnyway` writes it even so.
+ */
+export type AddBody<T> = T & { addAnyway?: boolean };
+
+/**
+ * What `PUT /api/sessions/<row>` and `PUT /api/transfers/<row>` take: the values the row
+ * held when it was loaded, and those it should hold. They answer with the sheet's
+ * EditOutcome, where `edited` also covers a row that already holds `to`.
+ */
+export interface EditBody<T> {
+  expected: T;
+  to: T;
+}
+
 export type ErrorKind =
   /** The request itself makes no sense, such as a date that doesn't exist. */
   | 'bad-request'
-  /** The sheet couldn't be read or written. */
+  /** A Session or Transfer that can't be saved as it is: `faults` says why. */
+  | 'invalid-entry'
+  /** The sheet couldn't be read or written. Nothing was written, for certain. */
   | 'sheet-failed'
+  /** The sheet was asked to write, and may or may not have done it. */
+  | 'outcome-unknown'
   /** No such address in the API. */
   | 'not-found'
   /** A fault in the server itself. */
@@ -33,6 +56,8 @@ export interface ErrorBody {
   kind: ErrorKind;
   /** For the player. */
   error: string;
+  /** Only with `invalid-entry`: each field that is wrong. */
+  faults?: EntryFault[];
   /** As in ResultsAnswer, so the page can say so even when it has no results. */
   madeUp: boolean;
 }

@@ -2,6 +2,7 @@
 // The expected figures are the worked example of issue #7.
 import type { Locator, Page } from '@playwright/test';
 import { sidewaysOverflow } from './layout.ts';
+import { cells, figure, open } from './reading.ts';
 import { expect, test } from './serve.ts';
 
 /** Late in the evening of 26 December 2026 in Denver, when it is already the 27th in UTC. */
@@ -30,14 +31,9 @@ test.beforeEach(async ({ page }) => {
   await page.clock.setFixedTime(LATE_EVENING);
 });
 
-/** The value beside a figure's label. */
-const figure = (page: Page, label: string): Locator =>
-  page.locator('dl > div').filter({ has: page.locator('dt').getByText(label, { exact: true }) }).locator('dd');
 const heading = (page: Page): Locator => page.getByRole('heading', { level: 2 });
 const choose = (page: Page, period: string): Promise<void> =>
   page.getByRole('group', { name: 'Period' }).getByRole('button', { name: period }).click();
-const open = (page: Page, view: string): Promise<void> =>
-  page.getByRole('navigation').getByRole('link', { name: view }).click();
 const graph = (page: Page, name: string): Locator => page.getByRole('img', { name });
 
 async function chooseCustom(page: Page, from: string, to: string): Promise<void> {
@@ -46,13 +42,6 @@ async function chooseCustom(page: Page, from: string, to: string): Promise<void>
   await page.getByLabel('To', { exact: true }).fill(to);
   await page.getByRole('button', { name: 'Apply' }).click();
 }
-
-/** The text of each cell of a table, by row, without its header. */
-const cells = async (table: Locator): Promise<string[][]> => {
-  await expect(table).toBeVisible();
-  const rows = await table.locator('tbody tr').all();
-  return Promise.all(rows.map((row) => row.getByRole('cell').allInnerTexts()));
-};
 
 /** Taps a graph at a share of its width, from 0 at its left edge to 1 at its right. */
 async function tapAt(chart: Locator, share: number): Promise<void> {

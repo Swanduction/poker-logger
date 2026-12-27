@@ -1,5 +1,6 @@
 // The Periods the player can choose, and the dates each one covers today. "Today" is the
 // phone's date.
+import { dateAt } from '../entries/index.ts';
 import type { CalendarDate } from '../sheet/index.ts';
 import type { Period } from '../stats/index.ts';
 import { formatDate } from './format.ts';
@@ -49,11 +50,7 @@ export function periodOf(choice: PeriodChoice, today: CalendarDate): Period {
 }
 
 /** Today by the phone's own clock and time zone. */
-export function todayOnPhone(): CalendarDate {
-  const now = new Date();
-  const two = (n: number) => String(n).padStart(2, '0');
-  return `${now.getFullYear()}-${two(now.getMonth() + 1)}-${two(now.getDate())}`;
-}
+export const todayOnPhone = (): CalendarDate => dateAt(new Date());
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 

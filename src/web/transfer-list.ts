@@ -1,8 +1,8 @@
-// Every Transfer, newest first.
+// Every Transfer, newest first. A Transfer's date opens it for editing.
 import { Component, computed, input } from '@angular/core';
 import type { InRow, Transfer } from '../sheet/index.ts';
 import { inDateOrder } from '../stats/index.ts';
-import { formatDate, formatMoney } from './format.ts';
+import { describeEntry, formatDate, formatMoney } from './format.ts';
 
 @Component({
   selector: 'transfer-list',
@@ -21,7 +21,9 @@ import { formatDate, formatMoney } from './format.ts';
         <tbody>
           @for (transfer of newestFirst(); track transfer.row) {
             <tr>
-              <td>{{ formatDate(transfer.date) }}</td>
+              <td>
+                <a [href]="'#edit-transfer-' + transfer.row" [attr.aria-label]="'Edit the Transfer of ' + describe(transfer)">{{ formatDate(transfer.date) }}</a>
+              </td>
               <td class="number">{{ formatMoney(transfer.amountCents) }}</td>
             </tr>
           }
@@ -35,6 +37,7 @@ export class TransferList {
   readonly transfers = input.required<InRow<Transfer>[]>();
   protected readonly newestFirst = computed(() => inDateOrder(this.transfers()).reverse());
 
+  protected readonly describe = (value: Transfer): string => describeEntry({ kind: 'transfer', value });
   protected readonly formatDate = formatDate;
   protected readonly formatMoney = formatMoney;
 }

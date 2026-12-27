@@ -23,6 +23,9 @@ trends-view,
 month-table,
 session-list,
 transfer-list,
+entry-form,
+typed-field,
+save-notices,
 line-chart {
   display: block;
 }
@@ -96,6 +99,123 @@ nav a {
 nav a[aria-current] {
   border-color: var(--won);
   font-weight: 600;
+}
+
+/* Adding and editing: the ways in, the form, and how its save went. */
+.add-links {
+  display: flex;
+  gap: 0.75rem;
+  margin: 0 0 1rem;
+}
+.add-links a {
+  flex: 1 1 0;
+  max-width: 14rem;
+  padding: 0.8rem 0.5rem;
+  border-radius: 0.5rem;
+  background: var(--felt);
+  color: #fff;
+  text-align: center;
+  text-decoration: none;
+}
+td a {
+  display: inline-block;
+  margin: -0.6rem 0;
+  padding: 0.6rem 0; /* the whole height of the row is a tap */
+  color: inherit;
+}
+entry-form form {
+  display: grid;
+  gap: 1rem;
+  max-width: 26rem;
+}
+.fields {
+  display: grid;
+  gap: 1rem;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.fields p {
+  margin: 0;
+}
+.fields label {
+  display: grid;
+  gap: 0.25rem;
+}
+.fields input:not([type='radio']) {
+  font: inherit;
+  width: 100%;
+  min-height: 2.75rem;
+  box-sizing: border-box;
+}
+.fields input[aria-invalid] {
+  outline: 2px solid var(--lost);
+}
+.fields .fault {
+  margin-top: 0.25rem;
+  color: var(--lost);
+}
+.signs {
+  display: flex;
+  gap: 0.75rem;
+}
+.signs label {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 2.75rem;
+  padding: 0 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+}
+.quiet {
+  justify-self: start;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-decoration: underline;
+}
+.outcome,
+.notice {
+  padding: 0.75rem 1rem;
+  border: 1px solid var(--lost);
+  border-radius: 0.5rem;
+  overflow-wrap: anywhere;
+}
+.notice {
+  margin-bottom: 1rem;
+}
+.notice:not(.unsaved) {
+  border-color: var(--won);
+}
+.outcome > :first-child,
+.notice > :first-child {
+  margin-top: 0;
+}
+.outcome > :last-child {
+  margin-bottom: 0;
+}
+.outcome dd {
+  margin: 0 0 0.5rem;
+  font-weight: 600;
+}
+.actions {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+}
+.main-action {
+  flex: 1;
+  border: 0;
+  border-radius: 0.5rem;
+  background: var(--felt);
+  color: #fff;
+}
+.main-action:disabled {
+  opacity: 0.6;
 }
 
 /* Choosing the Period. */

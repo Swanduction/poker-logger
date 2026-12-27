@@ -1,5 +1,6 @@
 // How values are written on the page.
 import type { CalendarDate, Cents } from '../sheet/index.ts';
+import type { Entry } from './draft.ts';
 
 const dateFormat = new Intl.DateTimeFormat('en-US', { dateStyle: 'medium', timeZone: 'UTC' });
 const wholeDollars = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
@@ -48,3 +49,11 @@ export const formatMonth = (month: string): string => monthFormat.format(new Dat
 
 /** `6.5` */
 export const formatHours = (hours: number): string => hoursFormat.format(hours);
+
+/** `Dec 26, 2026, 4.5 hours, −$150`; a Transfer has no hours. */
+export function describeEntry(entry: Entry): string {
+  const date = formatDate(entry.value.date);
+  if (entry.kind === 'transfer') return `${date}, ${formatMoney(entry.value.amountCents)}`;
+  const { hours, resultCents } = entry.value;
+  return `${date}, ${formatHours(hours)} ${hours === 1 ? 'hour' : 'hours'}, ${formatMoney(resultCents)}`;
+}

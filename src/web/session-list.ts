@@ -1,7 +1,7 @@
-// Every Session, newest first.
+// Every Session, newest first. A Session's date opens it for editing.
 import { Component, computed, input } from '@angular/core';
 import type { InRow, Session } from '../sheet/index.ts';
-import { formatDate, formatHours, formatMoney } from './format.ts';
+import { describeEntry, formatDate, formatHours, formatMoney } from './format.ts';
 
 @Component({
   selector: 'session-list',
@@ -21,7 +21,9 @@ import { formatDate, formatHours, formatMoney } from './format.ts';
         <tbody>
           @for (session of newestFirst(); track session.row) {
             <tr>
-              <td>{{ formatDate(session.date) }}</td>
+              <td>
+                <a [href]="'#edit-session-' + session.row" [attr.aria-label]="'Edit the Session of ' + describe(session)">{{ formatDate(session.date) }}</a>
+              </td>
               <td class="number">{{ formatHours(session.hours) }}</td>
               <td class="number" [class.won]="session.resultCents > 0" [class.lost]="session.resultCents < 0">
                 {{ formatMoney(session.resultCents) }}
@@ -38,6 +40,7 @@ export class SessionList {
   readonly sessions = input.required<InRow<Session>[]>();
   protected readonly newestFirst = computed(() => this.sessions().toReversed());
 
+  protected readonly describe = (value: Session): string => describeEntry({ kind: 'session', value });
   protected readonly formatDate = formatDate;
   protected readonly formatHours = formatHours;
   protected readonly formatMoney = formatMoney;

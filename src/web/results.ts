@@ -30,6 +30,8 @@ export class Results {
     const last = this.#last();
     return last !== null && sameChoice(last.choice, this.#chosen()) ? last : null;
   });
+  /** Whether something was saved that the answer on screen may not include. */
+  #savedSince = false;
   readonly loading = signal(false);
   /** Why the last load failed, for the player, or null when it didn't. */
   readonly error = signal<string | null>(null);
@@ -40,6 +42,12 @@ export class Results {
   choose(choice: PeriodChoice): Promise<void> {
     if (!sameChoice(choice, this.#chosen())) this.error.set(null);
     this.#chosen.set(choice);
+    return this.load();
+  }
+
+  /** Loads afresh after a save. Until a load succeeds, a failing one says the save landed. */
+  loadAfterSave(): Promise<void> {
+    this.#savedSince = true;
     return this.load();
   }
 
@@ -57,6 +65,7 @@ export class Results {
       const answer = await api.results(period, mine.signal);
       if (replaced()) return;
       this.#last.set({ choice, period, answer });
+      this.#savedSince = false; // a save starts a load of its own, so the last one began after it
       this.madeUp.set(answer.madeUp);
       this.error.set(null);
     } catch (err) {
@@ -64,7 +73,9 @@ export class Results {
       const what =
         this.figures() === null
           ? `${choiceLabel(choice)} could not be loaded.`
-          : 'Your results could not be refreshed. These are the last ones loaded.';
+          : this.#savedSince
+            ? 'Your entry was saved, but the figures are out of date: they could not be refreshed.'
+            : 'Your results could not be refreshed. These are the last ones loaded.';
       const known = err instanceof ApiError;
       this.error.set(`${what} ${known ? err.message : 'Something went wrong in the app.'}`);
       if (!known) throw err; // a fault of the page's own: the console gets it too

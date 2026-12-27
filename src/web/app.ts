@@ -2,13 +2,17 @@
 // the heading that says which Period the figures are for. What the results look like is
 // each view's own.
 //
-// The open view is in the address (#sessions), so the phone's Back button works.
+// The open view or form is in the address (#sessions, #add-session), so the phone's Back
+// button works.
 import { Component, computed, inject, signal } from '@angular/core';
+import { EntryForm } from './entry-form.ts';
 import { FiguresView } from './figures-view.ts';
 import { MonthTable } from './month-table.ts';
 import { PeriodPicker } from './period-picker.ts';
 import { choiceLabel, formatDates } from './periods.ts';
 import { Results } from './results.ts';
+import { SaveNotices } from './save-notices.ts';
+import { listBehind, Saves } from './saves.ts';
 import { SessionList } from './session-list.ts';
 import { TransferList } from './transfer-list.ts';
 import { TrendsView } from './trends-view.ts';
@@ -22,11 +26,15 @@ const VIEWS = [
   { id: 'transfers', label: 'Transfers', followsPeriod: false },
 ] as const;
 
-const viewInAddress = () => VIEWS.find(({ id }) => `#${id}` === location.hash) ?? VIEWS[0];
+/** A form's address gives the list behind it, for when that form can't be opened. */
+const viewInAddress = () => {
+  const id = listBehind(location.hash) ?? location.hash.slice(1);
+  return VIEWS.find((view) => view.id === id) ?? VIEWS[0];
+};
 
 @Component({
   selector: 'app-root',
-  imports: [FiguresView, MonthTable, PeriodPicker, SessionList, TransferList, TrendsView],
+  imports: [EntryForm, FiguresView, MonthTable, PeriodPicker, SaveNotices, SessionList, TransferList, TrendsView],
   host: { '(window:hashchange)': 'openViewInAddress()' },
   template: `
     <header class="page-header">
@@ -37,56 +45,66 @@ const viewInAddress = () => VIEWS.find(({ id }) => `#${id}` === location.hash) ?
     </header>
     <nav aria-label="Views">
       @for (each of views; track each.id) {
-        <a [href]="'#' + each.id" [attr.aria-current]="each.id === view().id ? 'page' : null">{{ each.label }}</a>
+        <a [href]="'#' + each.id" [attr.aria-current]="saves.open() === null && each.id === view().id ? 'page' : null">{{ each.label }}</a>
       }
     </nav>
     <main>
-      @if (view().followsPeriod) {
-        <period-picker />
-      }
-      @if (results.error(); as error) {
-        <div class="load-error" role="alert">
-          <p>{{ error }}</p>
-          <button type="button" (click)="results.load()" [disabled]="results.loading()">Try again</button>
-        </div>
-      }
-      @if (view().followsPeriod) {
-        @if (results.figures(); as figures) {
-          <section aria-labelledby="period-heading">
-            <h2 id="period-heading">{{ heading() }}</h2>
-            @if (dates(); as dates) {
-              <p class="muted dates">{{ dates }}</p>
-            }
-            @if (figures.answer.stats.sessionCount === 0) {
-              <p>No Sessions in this period</p>
-            }
-            @if (view().id === 'figures') {
-              <figures-view [stats]="figures.answer.stats" [unreadableRows]="figures.answer.unreadableRows" />
-            } @else if (figures.answer.stats.sessionCount > 0) {
-              @if (view().id === 'trends') {
-                <trends-view [stats]="figures.answer.stats" />
-              } @else {
-                <month-table [months]="figures.answer.stats.months" />
+      <save-notices />
+      @if (saves.open(); as draft) {
+        <entry-form [draft]="draft" />
+      } @else {
+        <p class="add-links">
+          <a href="#add-session">Add Session</a>
+          <a href="#add-transfer">Add Transfer</a>
+        </p>
+        @if (view().followsPeriod) {
+          <period-picker />
+        }
+        @if (results.error(); as error) {
+          <div class="load-error" role="alert">
+            <p>{{ error }}</p>
+            <button type="button" (click)="results.load()" [disabled]="results.loading()">Try again</button>
+          </div>
+        }
+        @if (view().followsPeriod) {
+          @if (results.figures(); as figures) {
+            <section aria-labelledby="period-heading">
+              <h2 id="period-heading">{{ heading() }}</h2>
+              @if (dates(); as dates) {
+                <p class="muted dates">{{ dates }}</p>
               }
-            }
-          </section>
+              @if (figures.answer.stats.sessionCount === 0) {
+                <p>No Sessions in this period</p>
+              }
+              @if (view().id === 'figures') {
+                <figures-view [stats]="figures.answer.stats" [unreadableRows]="figures.answer.unreadableRows" />
+              } @else if (figures.answer.stats.sessionCount > 0) {
+                @if (view().id === 'trends') {
+                  <trends-view [stats]="figures.answer.stats" />
+                } @else {
+                  <month-table [months]="figures.answer.stats.months" />
+                }
+              }
+            </section>
+          } @else if (results.loading()) {
+            <p class="muted" role="status">Loading…</p>
+          }
+        } @else if (results.answer(); as answer) {
+          @if (view().id === 'sessions') {
+            <session-list [sessions]="answer.sessions" />
+          } @else {
+            <transfer-list [transfers]="answer.transfers" />
+          }
         } @else if (results.loading()) {
           <p class="muted" role="status">Loading…</p>
         }
-      } @else if (results.answer(); as answer) {
-        @if (view().id === 'sessions') {
-          <session-list [sessions]="answer.sessions" />
-        } @else {
-          <transfer-list [transfers]="answer.transfers" />
-        }
-      } @else if (results.loading()) {
-        <p class="muted" role="status">Loading…</p>
       }
     </main>
   `,
 })
 export class App {
   protected readonly results = inject(Results);
+  protected readonly saves = inject(Saves);
   protected readonly views = VIEWS;
   protected readonly view = signal<(typeof VIEWS)[number]>(viewInAddress());
 
@@ -104,10 +122,12 @@ export class App {
   });
 
   constructor() {
+    this.saves.show(location.hash);
     void this.results.load();
   }
 
   protected openViewInAddress(): void {
+    this.saves.show(location.hash);
     this.view.set(viewInAddress());
     scrollTo(0, 0);
   }

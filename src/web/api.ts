@@ -1,6 +1,7 @@
 // The page's client for the HTTP API. Each call throws an ApiError when the server
 // refuses, fails or can't be reached.
-import type { ErrorBody, ErrorKind, ResultsAnswer } from '../server/answers.ts';
+import type { AddBody, EditBody, EntryFault, ErrorBody, ErrorKind, ResultsAnswer } from '../server/answers.ts';
+import type { AddOutcome, EditOutcome, Session, Transfer } from '../sheet/index.ts';
 import type { Period } from '../stats/index.ts';
 
 export type { ResultsAnswer } from '../server/answers.ts';
@@ -13,19 +14,22 @@ export class ApiError extends Error {
   readonly kind: ErrorKind | null;
   /** Whether the server's data is made up, or null when it didn't say. */
   readonly madeUp: boolean | null;
+  /** The fields the server refused, if that is what went wrong. */
+  readonly faults: EntryFault[];
 
   constructor(status: number | null, message: string, body: Partial<ErrorBody> = {}) {
     super(message);
     this.status = status;
     this.kind = body.kind ?? null;
     this.madeUp = body.madeUp ?? null;
+    this.faults = body.faults ?? [];
   }
 }
 
-async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
   let res: Response;
   try {
-    res = await fetch(`/api${path}`, { signal });
+    res = await fetch(`/api${path}`, init);
   } catch {
     throw new ApiError(null, 'Your PC could not be reached.');
   }
@@ -40,12 +44,21 @@ async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
   }
 }
 
+const send = <T>(method: 'POST' | 'PUT', path: string, body: unknown): Promise<T> =>
+  request<T>(path, { method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+
 export const api = {
   /** Everything the sheet holds, with the figures for `period`. */
   results: ({ from, to }: Period, signal?: AbortSignal) => {
     const query = new URLSearchParams();
     if (from !== null) query.set('from', from);
     if (to !== null) query.set('to', to);
-    return get<ResultsAnswer>(query.size === 0 ? '/results' : `/results?${query}`, signal);
+    return request<ResultsAnswer>(query.size === 0 ? '/results' : `/results?${query}`, { signal });
   },
+  addSession: (body: AddBody<Session>) => send<AddOutcome<Session>>('POST', '/sessions', body),
+  addTransfer: (body: AddBody<Transfer>) => send<AddOutcome<Transfer>>('POST', '/transfers', body),
+  editSession: (row: number, body: EditBody<Session>) =>
+    send<EditOutcome<Session>>('PUT', `/sessions/${row}`, body),
+  editTransfer: (row: number, body: EditBody<Transfer>) =>
+    send<EditOutcome<Transfer>>('PUT', `/transfers/${row}`, body),
 };

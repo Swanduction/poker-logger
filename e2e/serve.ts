@@ -7,7 +7,7 @@
 // a 502, no answer, a stopped server) is made by the server too, not by Playwright's
 // request routing, which a service worker bypasses.
 import { test as base } from '@playwright/test';
-import type { MiddlewareHandler } from 'hono';
+import type { HonoRequest, MiddlewareHandler } from 'hono';
 import { refuseAccess } from '../src/server/access.ts';
 import { startServer, type RunningServer } from '../src/server/server.ts';
 import { createFakeSheet, type FakeSeed, type FakeSheet } from '../src/sheet/fake.ts';
@@ -31,13 +31,21 @@ export interface App {
   answer502(which?: Which): void;
   /** Leaves these requests (default: all) unanswered from now on, as when the PC is asleep. */
   leaveUnanswered(which?: Which): void;
-  /** Ends whichever of the three above is on. A request already left unanswered stays so. */
+  /**
+   * Does what these requests (default: all) ask from now on, but holds each answer back
+   * until its `release()`, as on a slow connection. Gives the held answers, oldest first.
+   */
+  holdAnswers(which?: Which): { release(): void }[];
+  /** Ends whichever of the four above is on. A request already left unanswered or held stays so. */
   answerNormally(): void;
   /** Stops the server, dropping its connections. */
   stop(): Promise<void>;
   /** Starts it again on the same port, serving `pageDir`'s build if given, else the same one. */
   start(options?: { pageDir?: string }): Promise<void>;
 }
+
+const picks = (which: Which, { path, raw }: HonoRequest): boolean =>
+  typeof which === 'string' ? path.startsWith(which) : which(raw);
 
 export const test = base.extend<{ app: App; seed: FakeSeed }>({
   seed: [{}, { option: true }],
@@ -54,8 +62,7 @@ export const test = base.extend<{ app: App; seed: FakeSeed }>({
     /** Answers the requests `which` names with `answer`, and the rest as usual. */
     const troubleFor = (which: Which, answer: () => Promise<Response>) => {
       trouble = async (c, next) => {
-        const picked = typeof which === 'string' ? c.req.path.startsWith(which) : which(c.req.raw);
-        return picked ? answer() : next();
+        return picks(which, c.req) ? answer() : next();
       };
     };
 
@@ -79,6 +86,17 @@ export const test = base.extend<{ app: App; seed: FakeSeed }>({
       answer502: (which = '/') =>
         troubleFor(which, async () => new Response('Bad Gateway', { status: 502 })),
       leaveUnanswered: (which = '/') => troubleFor(which, () => new Promise(() => {})),
+      holdAnswers: (which = '/') => {
+        const held: { release(): void }[] = [];
+        trouble = async (c, next) => {
+          await next();
+          if (!picks(which, c.req)) return;
+          const released = Promise.withResolvers<void>();
+          held.push({ release: released.resolve });
+          await released.promise;
+        };
+        return held;
+      },
       answerNormally: () => {
         trouble = null;
       },
