@@ -1,10 +1,11 @@
-// The page's frame: the header, which view is open, what to do when loading fails, and
-// the heading that says which Period the figures are for. What the results look like is
-// each view's own.
+// The page's frame: the header with Refresh, which view is open, the ways to add an Entry,
+// what to do when loading fails, and the heading that says which Period the figures are
+// for. What the results look like is each view's own.
 //
 // The open view or form is in the address (#sessions, #add-session), so the phone's Back
 // button works.
 import { Component, computed, inject, signal } from '@angular/core';
+import { AddBar } from './add-bar.ts';
 import { EntryForm } from './entry-form.ts';
 import { FiguresView } from './figures-view.ts';
 import { formatMoment } from './format.ts';
@@ -35,13 +36,21 @@ const viewInAddress = () => {
 
 @Component({
   selector: 'app-root',
-  imports: [EntryForm, FiguresView, MonthTable, PeriodPicker, SaveNotices, SessionList, TransferList, TrendsView],
+  imports: [AddBar, EntryForm, FiguresView, MonthTable, PeriodPicker, SaveNotices, SessionList, TransferList, TrendsView],
   host: { '(window:hashchange)': 'openViewInAddress()' },
   template: `
     <header class="page-header">
       <h1>Poker Logger</h1>
       @if (results.madeUp()) {
         <p class="made-up">Made-up data</p>
+      }
+      @if (saves.open() === null) {
+        <button type="button" class="refresh" aria-label="Refresh" (click)="refresh()" [attr.aria-disabled]="results.loading() || null">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M20 12a8 8 0 1 1-2.34-5.66L20 8.7" />
+            <path d="M20 3.7v5h-5" />
+          </svg>
+        </button>
       }
     </header>
     <nav aria-label="Views">
@@ -54,13 +63,15 @@ const viewInAddress = () => {
       @if (saves.open(); as draft) {
         <entry-form [draft]="draft" />
       } @else {
-        <p class="add-links">
-          <a href="#add-session">Add Session</a>
-          <a href="#add-transfer">Add Transfer</a>
-        </p>
-        @if (view().followsPeriod) {
-          <period-picker />
-        }
+        <div class="controls">
+          @if (view().followsPeriod) {
+            <period-picker />
+          }
+          <p class="add-links">
+            <a href="#add-session" class="main-action">Add Session</a>
+            <a href="#add-transfer">Add Transfer</a>
+          </p>
+        </div>
         @if (error(); as error) {
           <div class="load-error" role="alert">
             <p>{{ error }}</p>
@@ -143,6 +154,11 @@ export class App {
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') void this.results.load();
     });
+  }
+
+  /** Its button isn't `disabled` during a load, only said to be: that would take the keyboard's focus off it. */
+  protected refresh(): void {
+    if (!this.results.loading()) void this.results.load();
   }
 
   protected openViewInAddress(): void {

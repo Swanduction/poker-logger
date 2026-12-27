@@ -10,6 +10,9 @@ export const LATE_EVENING = new Date('2026-12-27T05:30:00Z');
 export const figure = (page: Page, label: string): Locator =>
   page.locator('dl > div').filter({ has: page.locator('dt').getByText(label, { exact: true }) }).locator('dd');
 
+/** What is under the header and the views' links. */
+export const main = (page: Page): Locator => page.getByRole('main');
+
 /** Opens a view by its link. */
 export const open = (page: Page, view: string): Promise<void> =>
   page.getByRole('navigation').getByRole('link', { name: view }).click();

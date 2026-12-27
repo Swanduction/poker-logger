@@ -5,12 +5,12 @@ import type { CalendarDate } from '../sheet/index.ts';
 import type { Period } from '../stats/index.ts';
 import { formatDate } from './format.ts';
 
-/** The choices with a name of their own, in the order the page offers them. */
+/** The choices with a name of their own, in the order the page offers them. `short` is what their buttons have room for. */
 export const NAMED_PERIODS = [
-  { kind: 'all-time', label: 'All time' },
-  { kind: 'this-year', label: 'This year' },
-  { kind: 'last-12-months', label: 'Last 12 months' },
-  { kind: 'last-90-days', label: 'Last 90 days' },
+  { kind: 'all-time', label: 'All time', short: 'All' },
+  { kind: 'this-year', label: 'This year', short: 'Year' },
+  { kind: 'last-12-months', label: 'Last 12 months', short: '12 mo' },
+  { kind: 'last-90-days', label: 'Last 90 days', short: '90 days' },
 ] as const;
 
 export type NamedPeriod = (typeof NAMED_PERIODS)[number]['kind'];

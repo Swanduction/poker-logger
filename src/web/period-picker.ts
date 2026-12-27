@@ -1,4 +1,4 @@
-// Chooses the Period: a button for each named one, a form for custom dates, and Refresh.
+// Chooses the Period: a button for each named one, and a form for custom dates.
 import { Component, computed, inject, signal } from '@angular/core';
 import { DateField } from './date-field.ts';
 import { NAMED_PERIODS } from './periods.ts';
@@ -12,10 +12,11 @@ import { Results } from './results.ts';
       @for (named of namedPeriods; track named.kind) {
         <button
           type="button"
+          [attr.aria-label]="named.label"
           [attr.aria-pressed]="results.chosen().kind === named.kind"
           (click)="customOpen.set(false); results.choose({ kind: named.kind })"
         >
-          {{ named.label }}
+          {{ named.short }}
         </button>
       }
       <button
@@ -24,9 +25,8 @@ import { Results } from './results.ts';
         [attr.aria-expanded]="customOpen()"
         (click)="customOpen.set(!customOpen())"
       >
-        Custom…
+        Custom
       </button>
-      <button type="button" class="refresh" (click)="results.load()" [disabled]="results.loading()">Refresh</button>
     </div>
     @if (customOpen()) {
       <form class="custom-period" aria-label="Custom period" (submit)="$event.preventDefault(); apply()">
