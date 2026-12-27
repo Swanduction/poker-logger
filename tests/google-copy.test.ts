@@ -5,7 +5,8 @@ import { once } from 'node:events';
 import { readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it, onTestFinished } from 'vitest';
-import { cell, createStandIn, madeUpKeyFile, SHEET_ID, type StandIn } from './google-stand-in.ts';
+import { cell } from './google-cell.ts';
+import { createStandIn, madeUpKeyFile, SHEET_ID, type StandIn } from './google-stand-in.ts';
 import { changes, EXTRA_TAB, openTestCopy, readTestSettings, type TestCopyOptions } from './google/test-copy.ts';
 import { tempDir } from './temp-dir.ts';
 
@@ -124,16 +125,17 @@ describe('Undoing', () => {
 
     child.kill('SIGKILL');
     await once(child, 'close');
-    // What the killed run could have left: an added row, and a changed one of the player's.
+    // What the killed run could have left: an added row, a changed one of the player's, and a tab.
     const main = standIn.tabs[0]!;
     main.cells[2] = [cell('1999-01-05'), cell(5), cell(1)];
     main.table!.range.endRowIndex = 3;
     main.cells[1]![1] = cell(99);
+    standIn.tabs.push({ sheetId: 99, title: `${EXTRA_TAB} 1`, rowCount: 3, cells: [[cell('Date')]] });
     const lines: string[] = [];
     const next = await openTestCopy({ ...given, log: (line) => lines.push(line) });
 
     expect(changes(before, await next.snapshot())).toEqual([]);
-    expect(lines[0]).toContain('left 5 changes');
+    expect(lines[0]).toContain('left 6 changes');
     await next.close();
     expect(lines.at(-1)!.replace('After: ', 'Before:')).toBe(lines.at(-2));
   });
@@ -153,7 +155,7 @@ describe('Undoing', () => {
     expect(writes(standIn)).toBe(0);
   });
 
-  it('takes out the extra tab a killed run made, and no tab of the player\'s', async () => {
+  it('takes out the extra tab a test made, and no tab of the player\'s', async () => {
     const standIn = createStandIn();
     const given = options(standIn);
     const copy = await openTestCopy(given);
@@ -188,6 +190,16 @@ describe('Undoing', () => {
       'Withdrawals/Deposits: grid',
     ]);
   });
+});
+
+it('A change to a conditional format is seen, and said to be one that cannot be put back', async () => {
+  const standIn = createStandIn();
+  const main = standIn.tabs[0]!;
+  main.conditionalFormats = [{ ranges: [{ endRowIndex: 2 }] }];
+  const copy = await openTestCopy(options(standIn));
+  main.conditionalFormats = [{ ranges: [{ endRowIndex: 3 }] }];
+
+  await expect(copy.close()).rejects.toThrow('still changed: Sessions + Summary: conditionalFormats');
 });
 
 async function snapshotOf(standIn: StandIn) {

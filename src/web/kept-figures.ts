@@ -6,7 +6,7 @@ import type { PeriodChoice } from './periods.ts';
 import type { Loaded } from './results.ts';
 
 /** Raise it when ResultsAnswer or Loaded changes: what an older build kept is then ignored. */
-const SHAPE = 1;
+const SHAPE = 2;
 /** How many custom Periods are kept, the last loaded. Each named one always is. */
 const CUSTOM_KEPT = 8;
 

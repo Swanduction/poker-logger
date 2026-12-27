@@ -77,6 +77,15 @@ describe('Updating', { timeout: 60_000 }, () => {
     expect(output).toContain(`The live app runs ${commit}`);
   });
 
+  it('succeeds, exit 0, though whoever read its output has gone', async () => {
+    const live = await installed();
+    live.commit('first');
+    const update = live.start('update');
+    update.stopReading();
+    expect((await update.done).code).toBe(0);
+    expect(await live.answer()).toBe('first');
+  });
+
   it('allows 2 minutes for the fetch, 10 each for setup and build, and 30 seconds to answer', async () => {
     const { output } = await (await liveCopy()).run('update', ['--help']);
     expect(output).toMatch(/fetch +120 .*\n +setup +600 .*\n +build +600 .*\n +start +30 /);
@@ -146,11 +155,14 @@ describe('Settings the app would not start with', { timeout: 60_000 }, () => {
   it.each([
     ['POKER_LOGGER_DEV_LOGIN', 'POKER_LOGGER_DEV_LOGIN=1'],
     ['POKER_LOGGER_LOGIN', 'POKER_LOGGER_LOGIN='],
+    ['a character that no login has', 'POKER_LOGGER_LOGIN=“player@example.com”'],
+    ['not UTF-8 text', Buffer.from([0x23, 0xe9])],
     ['POKER_LOGGER_PORT', 'POKER_LOGGER_PORT='],
   ])('stop an update before it changes anything: %s', async (name, line) => {
     const live = await running();
     const before = untouched(live);
-    appendFileSync(live.settings, `${line}\n`);
+    appendFileSync(live.settings, line);
+    appendFileSync(live.settings, '\n');
 
     const { code, output } = await live.run('update');
 

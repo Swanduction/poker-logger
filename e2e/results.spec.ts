@@ -2,11 +2,8 @@
 // The expected figures are the worked example of issue #7.
 import type { Locator, Page } from '@playwright/test';
 import { sidewaysOverflow } from './layout.ts';
-import { cells, figure, open } from './reading.ts';
-import { expect, test } from './serve.ts';
-
-/** Late in the evening of 26 December 2026 in Denver, when it is already the 27th in UTC. */
-const LATE_EVENING = new Date('2026-12-27T05:30:00Z');
+import { cells, choose, figure, LATE_EVENING, open } from './reading.ts';
+import { expect, test, type App } from './serve.ts';
 
 const SESSIONS = [
   ['2026-02-14', 8, -410],
@@ -32,15 +29,19 @@ test.beforeEach(async ({ page }) => {
 });
 
 const heading = (page: Page): Locator => page.getByRole('heading', { level: 2 });
-const choose = (page: Page, period: string): Promise<void> =>
-  page.getByRole('group', { name: 'Period' }).getByRole('button', { name: period }).click();
 const graph = (page: Page, name: string): Locator => page.getByRole('img', { name });
 
-async function chooseCustom(page: Page, from: string, to: string): Promise<void> {
+const from = (page: Page): Locator => page.getByLabel('From', { exact: true });
+const to = (page: Page): Locator => page.getByLabel('To', { exact: true });
+const apply = (page: Page): Locator => page.getByRole('button', { name: 'Apply' });
+/** How often the page has asked for the figures. */
+const loads = (app: App): number => app.requests.filter(({ path }) => path === '/api/results').length;
+
+async function chooseCustom(page: Page, first: string, last: string): Promise<void> {
   await choose(page, 'Custom');
-  await page.getByLabel('From', { exact: true }).fill(from);
-  await page.getByLabel('To', { exact: true }).fill(to);
-  await page.getByRole('button', { name: 'Apply' }).click();
+  await from(page).fill(first);
+  await to(page).fill(last);
+  await apply(page).click();
 }
 
 /** Taps a graph at a share of its width, from 0 at its left edge to 1 at its right. */
@@ -136,22 +137,20 @@ test.describe('The dates of each Period, by the phone’s date', () => {
 test('A custom Period shows its own figures, and cannot be applied when it ends before it starts', async ({ page, app }) => {
   await page.goto('/');
   await expect(figure(page, 'Profit')).toHaveText('−$35');
-  const loads = () => app.requests.filter(({ path }) => path === '/api/results').length;
 
   await choose(page, 'Custom');
-  const apply = page.getByRole('button', { name: 'Apply' });
-  await expect(apply).toBeDisabled();
-  await page.getByLabel('From', { exact: true }).fill('2025-12-31');
-  await page.getByLabel('To', { exact: true }).fill('2025-01-01');
+  await expect(apply(page)).toBeDisabled();
+  await from(page).fill('2025-12-31');
+  await to(page).fill('2025-01-01');
   await expect(page.getByText('The end is before the start.')).toBeVisible();
-  await expect(apply).toBeDisabled();
-  await page.getByLabel('To', { exact: true }).press('Enter');
+  await expect(apply(page)).toBeDisabled();
+  await to(page).press('Enter');
   await expect(heading(page)).toHaveText('All time');
-  expect(loads()).toBe(1);
+  expect(loads(app)).toBe(1);
 
-  await page.getByLabel('From', { exact: true }).fill('2025-01-01');
-  await page.getByLabel('To', { exact: true }).fill('2025-12-31');
-  await apply.click();
+  await from(page).fill('2025-01-01');
+  await to(page).fill('2025-12-31');
+  await apply(page).click();
   await expect(heading(page)).toHaveText('Jan 1, 2025 – Dec 31, 2025');
   await expect(figure(page, 'Profit')).toHaveText('$375');
   await expect(figure(page, 'Hourly Rate')).toHaveText('$20.27');
@@ -160,10 +159,6 @@ test('A custom Period shows its own figures, and cannot be applied when it ends 
 });
 
 test.describe('Typing custom dates', () => {
-  const from = (page: Page): Locator => page.getByLabel('From', { exact: true });
-  const to = (page: Page): Locator => page.getByLabel('To', { exact: true });
-  const apply = (page: Page): Locator => page.getByRole('button', { name: 'Apply' });
-
   /** Types from the field's first part, the month, at a person's pace: the page redraws between keys. */
   const type = async (page: Page, field: Locator, digits: string) => {
     await field.focus();
@@ -202,7 +197,7 @@ test.describe('Typing custom dates', () => {
     await expect(apply(page)).toBeDisabled();
     await to(page).press('Enter');
     await expect(heading(page)).toHaveText('All time');
-    expect(app.requests.filter(({ path }) => path === '/api/results')).toHaveLength(1);
+    expect(loads(app)).toBe(1);
   });
 });
 

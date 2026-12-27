@@ -1,4 +1,4 @@
-// The one way tests make a scratch directory: a fresh one under the OS temp dir,
+// The one way vitest tests make a scratch directory: a fresh one under the OS temp dir,
 // removed when the test ends.
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';

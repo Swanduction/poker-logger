@@ -2,13 +2,12 @@
 // ResultsSheet meets, what it asks Google for, and what each failure turns into. How the
 // real Google behaves is proved by `pnpm test:google`.
 import { setTimeout as realTime } from 'node:timers/promises';
-import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
-import { startServer } from '../src/server/server.ts';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createGoogleSheet } from '../src/sheet/google.ts';
 import { SheetError, type ResultsSheet } from '../src/sheet/index.ts';
+import { cell } from './google-cell.ts';
 import {
   ACCOUNT,
-  cell,
   createStandIn,
   madeUpKeyFile,
   SHEET_ID,
@@ -16,6 +15,7 @@ import {
   type StandInCall,
   type StandInFailure,
 } from './google-stand-in.ts';
+import { serve } from './harness.ts';
 import { openTestCopy } from './google/test-copy.ts';
 import { describeSheetContract } from './sheet-contract.ts';
 import { tempDir } from './temp-dir.ts';
@@ -204,6 +204,17 @@ describe('Adding', () => {
     expect(entered(standIn, 2, 3)).toEqual([45662, -300.5, null, null, 'Site 3', 300]);
   });
 
+  it('gives the first Transfer of all the format of a date and of money, having no row to copy them from', async () => {
+    const standIn = createStandIn(undefined, []);
+
+    expect(await open(standIn).addTransfer(transfer)).toEqual({ kind: 'added', added: { row: 2, ...transfer } });
+
+    expect(standIn.tabs[2]!.cells[1]!.slice(0, 2)).toEqual([
+      { userEnteredValue: { numberValue: 45662 }, userEnteredFormat: { numberFormat: { type: 'DATE' } } },
+      { userEnteredValue: { numberValue: -300.5 }, userEnteredFormat: { numberFormat: { type: 'CURRENCY' } } },
+    ]);
+  });
+
   it('adds a row to the tab when the Transfers fill it', async () => {
     const standIn = createStandIn();
     standIn.tabs[2]!.rowCount = 2;
@@ -270,6 +281,20 @@ describe('When the hours and Result columns were swapped', () => {
   }
   const FIX = '"Duration (hrs)" in column B and "Amount" in column C';
 
+  it('no figures are read, saying what to fix, whichever of the tabs it is in', async () => {
+    const swapped = createStandIn([['2025-01-05', 4.5, 100]]); // hours and Result both read as numbers
+    swapColumns(swapped);
+    const err = await failure(open(swapped).read());
+    expect(err.failure).toBe('did-not-happen');
+    expect(err.message).toContain('"Sessions + Summary"');
+    expect(err.message).toContain(FIX);
+    expect(sent(swapped, 'read')).toHaveLength(1);
+
+    const transfers = createStandIn();
+    transfers.tabs[2]!.cells[0]!.splice(0, 2, cell('Amount'), cell('Date'));
+    expect((await failure(open(transfers).read())).message).toContain('"Withdrawals/Deposits" must have "Date" in column A');
+  });
+
   it.each([
     ['', {}],
     [', "Save anyway" included', { addAnyway: true }],
@@ -316,7 +341,9 @@ describe('Editing', () => {
     await open(standIn).editSession(3, session, { ...session, hours: 5 });
 
     expect(entered(standIn, 0, 3)).toEqual([45662, 5, -123.45, ...formulas]);
-    expect(JSON.parse(sent(standIn, 'write')[0]!.body).requests).toHaveLength(1);
+    const { requests } = JSON.parse(sent(standIn, 'write')[0]!.body);
+    expect(requests).toHaveLength(1);
+    expect(requests[0].updateCells.fields).toBe('userEnteredValue'); // the formats stay
   });
 
   it('leaves a formula in a field the player did not change, and replaces it in one they did', async () => {
@@ -513,12 +540,9 @@ describe('Failures', () => {
 describe('Behind the server', () => {
   it('takes an add, and an edit that leaves a formula alone; one that changes nothing, or is stale, writes nothing', async () => {
     const standIn = createStandIn(undefined, [['2025-01-01', '=3-2']]);
-    const server = await startServer({ sheet: open(standIn), access: { devLogin: true }, closeGraceMs: 0 });
-    onTestFinished(() => server.close());
-    const send = async (method: string, path: string, body: object) => {
-      const headers = { 'content-type': 'application/json', origin: server.url };
-      return (await fetch(`${server.url}/api${path}`, { method, headers, body: JSON.stringify({ ...body, madeUp: false }) })).json();
-    };
+    const server = await serve(open(standIn));
+    const send = async (method: string, path: string, body: object) =>
+      (await server.request(method, `/api${path}`, { body: { ...body, madeUp: false } })).json();
     const was = { date: '2025-01-01', amountCents: 100 };
     const to = { ...was, date: '2025-02-01' };
 
@@ -538,12 +562,10 @@ describe('Behind the server', () => {
     ['made for made-up data', { madeUp: true }],
   ])('refuses an add or an edit %s, and writes nothing', async (_what, says) => {
     const standIn = createStandIn(undefined, [['2025-01-01', 1]]);
-    const server = await startServer({ sheet: open(standIn), access: { devLogin: true }, closeGraceMs: 0 });
-    onTestFinished(() => server.close());
+    const server = await serve(open(standIn));
     const was = { date: '2025-01-01', amountCents: 100 };
     const send = async (method: string, path: string, body: object) => {
-      const headers = { 'content-type': 'application/json', origin: server.url };
-      const res = await fetch(`${server.url}/api${path}`, { method, headers, body: JSON.stringify({ ...body, ...says }) });
+      const res = await server.request(method, `/api${path}`, { body: { ...body, ...says } });
       return { status: res.status, body: await res.json() };
     };
 

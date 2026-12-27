@@ -1,5 +1,7 @@
 // scripts/live/update when the fetch, setup or build fails or hangs, on a throwaway live
 // copy (tests/live-harness.ts).
+import { rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { FAILS, HANGS, running, untouched, type LiveCopy } from './live-harness.ts';
 
@@ -51,6 +53,22 @@ describe('A step that goes wrong', { timeout: 60_000 }, () => {
     expect((await live.run('update')).code).toBe(1);
 
     expect(untouched(live)).toEqual(before);
+  });
+
+  it('says how to replace a damaged clone when the fetch fails, and that works', async () => {
+    const live = await running();
+    live.commit('second');
+    writeFileSync(join(live.dir, 'repo/.git/refs/remotes/origin/main'), 'damaged\n');
+    const failed = await live.run('update');
+    expect(failed.code, failed.output).toBe(1);
+    expect(failed.output).toContain(`  rm -rf ${live.dir}/repo\n`);
+    expect(await live.answer()).toBe('first');
+
+    rmSync(join(live.dir, 'repo'), { recursive: true });
+    expect((await live.run('install')).code).toBe(0);
+    const { code, output } = await live.run('update');
+    expect(code, output).toBe(0);
+    expect(await live.answer()).toBe('second');
   });
 
   it('says so when --ref names nothing on the remote', async () => {

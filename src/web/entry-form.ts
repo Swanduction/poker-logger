@@ -1,11 +1,13 @@
 // The form that adds or edits a Session or Transfer. What is typed and what became of
 // saving it are the Draft's; Saves does the saving.
-import { afterNextRender, Component, computed, ElementRef, inject, Injector, input } from '@angular/core';
+import { afterNextRender, Component, computed, ElementRef, inject, Injector, input, linkedSignal } from '@angular/core';
 import { DateField } from './date-field.ts';
 import type { Draft, DraftState, FormField } from './draft.ts';
-import { describeEntry, formatMoney, formatTimes } from './format.ts';
+import { describeEntry, KINDS } from './entry-kinds.ts';
+import { formatMoney, formatTimes } from './format.ts';
+import { Results } from './results.ts';
 import { Saves } from './saves.ts';
-import { Tries, VERDICTS } from './tries.ts';
+import { OVERSHADOWED, Tries, VERDICTS } from './tries.ts';
 import { TypedField } from './typed-field.ts';
 
 @Component({
@@ -29,10 +31,10 @@ import { TypedField } from './typed-field.ts';
             <p class="fault" id="date-fault">{{ fault }}</p>
           }
         </div>
-        @if (isSession()) {
+        @if (kind().hasHours) {
           <typed-field name="hours" label="Hours" [(typed)]="draft().hours" [fault]="fault('hours')" />
         }
-        @if (isSession() && draft().fromCash()) {
+        @if (kind().hasHours && draft().fromCash()) {
           <typed-field name="buy-in" label="Total buy-in ($)" [(typed)]="draft().buyIn" [fault]="fault('buy-in')" />
           <typed-field name="cash-out" label="Cash-out ($)" [(typed)]="draft().cashOut" [fault]="fault('cash-out')" />
           <p>
@@ -40,7 +42,7 @@ import { TypedField } from './typed-field.ts';
             <output>{{ workedOut() }}</output>
           </p>
         } @else {
-          <div class="signs" role="radiogroup" [attr.aria-label]="isSession() ? 'Won or lost' : 'In or out'">
+          <div class="signs" role="radiogroup" [attr.aria-label]="kind().amount.sign">
             @for (sign of signs(); track sign.value) {
               <label>
                 <input
@@ -55,12 +57,12 @@ import { TypedField } from './typed-field.ts';
           </div>
           <typed-field
             name="amount"
-            [label]="isSession() ? 'Result ($)' : 'Amount ($)'"
+            [label]="kind().amount.label"
             [(typed)]="draft().amount"
-            [fault]="fault(isSession() ? 'Result' : 'amount')"
+            [fault]="fault(kind().amount.field)"
           />
         }
-        @if (isSession()) {
+        @if (kind().hasHours) {
           <button type="button" class="quiet" (click)="draft().fromCash.set(!draft().fromCash()); saves.changed(draft())">
             {{ draft().fromCash() ? 'Enter the Result instead' : 'Enter buy-in and cash-out instead' }}
           </button>
@@ -77,7 +79,11 @@ import { TypedField } from './typed-field.ts';
                   <li>{{ describe(match) }}</li>
                 }
               </ul>
-              <p>Is this another one?</p>
+              @if (discarding()) {
+                <p>Discard it? It goes from this phone. Your sheet stays as it is.</p>
+              } @else {
+                <p>Is this another one?</p>
+              }
             }
             @case ('changed') {
               <p>Nothing was written now: this row of your sheet has changed since it was loaded.</p>
@@ -87,7 +93,14 @@ import { TypedField } from './typed-field.ts';
                 <dt>You typed</dt>
                 <dd>{{ describe(outcome.entry) }}</dd>
               </dl>
-              <p>To correct it, go back to the list, which is loaded afresh, and open the right {{ noun() }} there.</p>
+              <p>
+                To correct it, go back to the list and open the right {{ noun() }} there.
+                @if (results.loading()) {
+                  The list is being loaded afresh.
+                } @else if (results.trouble(results.lists()) !== null) {
+                  The list could not be loaded afresh, so tap Try again there first.
+                }
+              </p>
             }
             @case ('failed') {
               <p>
@@ -96,7 +109,7 @@ import { TypedField } from './typed-field.ts';
                 @if (verdict() === 'in doubt') {
                   Saving again checks the sheet first.
                 } @else if (verdict() === 'overshadowed') {
-                  Another try with the same values may be in your sheet.
+                  {{ overshadowed }}
                 }
               </p>
             }
@@ -113,8 +126,13 @@ import { TypedField } from './typed-field.ts';
 
       <div class="actions">
         @if (outcome()?.kind === 'matching') {
-          <button type="button" class="main-action" (click)="save(true)">Save anyway</button>
-          <button type="button" (click)="saves.dontSave(draft())">Don’t save</button>
+          @if (discarding()) {
+            <button type="button" (click)="saves.dontSave(draft())">Yes, discard it</button>
+            <button type="button" (click)="discarding.set(false)">Keep it</button>
+          } @else {
+            <button type="button" class="main-action" (click)="save(true)">Save anyway</button>
+            <button type="button" (click)="dontSave()">Don’t save</button>
+          }
         } @else if (over()) {
           <button type="button" class="main-action" (click)="saves.close()">{{ outcome()?.kind === 'gone' ? 'Back' : 'Back to the list' }}</button>
         } @else {
@@ -132,14 +150,15 @@ export class EntryForm {
   readonly #element = inject<ElementRef<HTMLElement>>(ElementRef).nativeElement;
   readonly #injector = inject(Injector);
 
-  protected readonly isSession = computed(() => this.draft().kind === 'session');
-  protected readonly noun = computed(() => (this.isSession() ? 'Session' : 'Transfer'));
+  protected readonly results = inject(Results);
+
+  protected readonly kind = computed(() => KINDS[this.draft().kind]);
+  protected readonly noun = computed(() => this.kind().noun);
   protected readonly heading = computed(() => `${this.draft().editing === null ? 'Add' : 'Edit'} ${this.noun()}`);
-  protected readonly signs = computed(() =>
-    this.isSession()
-      ? ([{ value: 1, label: 'Won' }, { value: -1, label: 'Lost' }] as const)
-      : ([{ value: 1, label: 'Money in' }, { value: -1, label: 'Money out' }] as const),
-  );
+  protected readonly signs = computed(() => {
+    const { above, below } = this.kind().amount;
+    return [{ value: 1, label: above }, { value: -1, label: below }] as const;
+  });
   protected readonly saving = computed(() => this.draft().state().kind === 'saving');
   /** The state, when it is one the player must answer or know about. */
   protected readonly outcome = computed(() => {
@@ -153,8 +172,10 @@ export class EntryForm {
     if (state.kind !== 'failed') return null;
     // Another page may have dismissed the doubt: what the player reads here doesn't turn into "Not saved".
     if (state.inDoubt && this.tries.of(this.draft().id) === undefined) return 'in doubt';
-    return this.tries.verdict(this.draft().id, { entry: state.entry, madeUp: this.draft().madeUp !== false });
+    return this.tries.verdict(this.draft().id, { entry: state.entry, madeUp: this.draft().madeUp });
   });
+  /** Whether the player is asked if the Unsaved Entry may go. Changing the entry takes the question away. */
+  protected readonly discarding = linkedSignal(() => this.draft().state() === null);
   /** The row, or the Unsaved Entry, isn't what it was, so this form can only be left. */
   protected readonly over = computed(() => ['changed', 'gone'].includes(this.draft().state().kind));
   protected readonly workedOut = computed(() => {
@@ -165,10 +186,17 @@ export class EntryForm {
   protected readonly describe = describeEntry;
   protected readonly times = formatTimes;
   protected readonly words = VERDICTS;
+  protected readonly overshadowed = OVERSHADOWED;
 
   protected fault(field: FormField): string | null {
     const state = this.draft().state();
     return state.kind === 'invalid' ? (state.faults.find((f) => f.field === field)?.message ?? null) : null;
+  }
+
+  /** An entry that was kept goes only once the player has said so twice; one just typed, at once. */
+  protected dontSave(): void {
+    if (this.draft().ofUnsaved) this.discarding.set(true);
+    else this.saves.dontSave(this.draft());
   }
 
   protected save(confirmed = false): void {

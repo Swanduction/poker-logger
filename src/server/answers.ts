@@ -10,13 +10,11 @@ export type { EntryFault } from '../entries/index.ts';
  * `GET /api/results?from=&to=`: everything the sheet holds now, and the figures for the
  * Period from `from` to `to`. Leaving out an end leaves it open; both, all time.
  */
-export interface ResultsAnswer extends Omit<SheetContents, 'sessions'> {
+export interface ResultsAnswer extends Omit<SheetContents, 'sessions' | 'smoothingRate'> {
   /** In date order; Sessions on one date keep their sheet order. */
   sessions: InRow<Session>[];
   /** The Period's figures. The lists hold everything, whatever the Period. */
   stats: Stats;
-  /** When the sheet was read, as an ISO 8601 time in UTC. */
-  readAt: string;
   /** True when the rows are invented. */
   madeUp: boolean;
 }
@@ -24,24 +22,34 @@ export interface ResultsAnswer extends Omit<SheetContents, 'sessions'> {
 /**
  * Every add and edit says which sheet it is for, so that one made while the page showed
  * made-up data never reaches the player's own sheet, nor the other way round. One that
- * doesn't say counts as made-up. A mismatch is refused with `other-sheet`.
+ * doesn't say, because the phone couldn't know yet, counts as made-up (isForMadeUp in
+ * src/entries). A mismatch is refused with `other-sheet`.
  */
 export interface ForSheet {
   madeUp?: boolean;
 }
 
 /**
+ * Every add and edit carries an ID of its own, new each time the player saves. The browser
+ * may send one request twice by itself: the ID is how the server knows, and gives the repeat
+ * the first one's answer.
+ */
+export interface OneSend {
+  sendId?: string;
+}
+
+/**
  * What `POST /api/sessions` and `POST /api/transfers` take. They answer with the sheet's
  * AddOutcome: added, or not written because rows match. `addAnyway` writes it even so.
  */
-export type AddBody<T> = T & ForSheet & { addAnyway?: boolean };
+export type AddBody<T> = T & ForSheet & OneSend & { addAnyway?: boolean };
 
 /**
  * What `PUT /api/sessions/<row>` and `PUT /api/transfers/<row>` take: the values the row
  * held when it was loaded, and those it should hold. They answer with the sheet's
  * EditOutcome, where `edited` also covers a row that already holds `to`.
  */
-export interface EditBody<T> extends ForSheet {
+export interface EditBody<T> extends ForSheet, OneSend {
   expected: T;
   to: T;
 }

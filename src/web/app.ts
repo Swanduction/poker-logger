@@ -7,6 +7,7 @@
 import { Component, computed, inject, signal } from '@angular/core';
 import { EntryForm } from './entry-form.ts';
 import { FiguresView } from './figures-view.ts';
+import { formatMoment } from './format.ts';
 import { MonthTable } from './month-table.ts';
 import { PeriodPicker } from './period-picker.ts';
 import { choiceLabel, formatDates } from './periods.ts';
@@ -66,6 +67,9 @@ const viewInAddress = () => {
             <button type="button" (click)="results.load()" [disabled]="results.loading()">Try again</button>
           </div>
         }
+        @if (checking(); as checking) {
+          <p class="muted" role="status">{{ checking }}</p>
+        }
         @if (view().followsPeriod) {
           @if (results.figures(); as figures) {
             <section aria-labelledby="period-heading">
@@ -117,14 +121,20 @@ export class App {
   protected readonly dates = computed(() => {
     const figures = this.results.figures();
     if (figures === null || figures.choice.kind === 'custom') return null;
-    const { from, to } = figures.period;
+    const { from, to } = figures.answer.stats.period;
     return from === null || to === null ? null : formatDates({ from, to });
   });
 
+  /** The answer that what is on screen comes from. */
+  readonly #shown = computed(() => (this.view().followsPeriod ? this.results.figures() : this.results.lists()));
   /** What went wrong with the last load, said of what is on screen. */
-  protected readonly error = computed(() =>
-    this.results.trouble(this.view().followsPeriod ? this.results.figures() : this.results.lists()),
-  );
+  protected readonly error = computed(() => this.results.trouble(this.#shown()));
+  /** Said of what is on screen while a load takes long, unless `error` says how old it is. */
+  protected readonly checking = computed(() => {
+    const shown = this.#shown();
+    if (shown === null || !this.results.slow() || this.error() !== null) return null;
+    return `Checking your sheet for changes. What is shown was loaded on ${formatMoment(shown.loadedAt)}.`;
+  });
 
   constructor() {
     this.saves.show(location.hash);

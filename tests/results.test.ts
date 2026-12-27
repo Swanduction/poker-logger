@@ -27,14 +27,13 @@ describe('GET /api/results', () => {
     ]);
   });
 
-  it('gives every Transfer, the smoothing rate and the unreadable rows', async () => {
+  it('gives every Transfer and the unreadable rows', async () => {
     const server = await startTestServer({
       sessions: [['2025-01-03', null, 200]],
       transfers: [
         ['2025-01-01', 1000],
         ['2025-06-01', -300],
       ],
-      smoothingRate: 0.004,
     });
 
     const answer = await server.getJson<ResultsAnswer>(results);
@@ -43,18 +42,27 @@ describe('GET /api/results', () => {
       { row: 2, date: '2025-01-01', amountCents: 100000 },
       { row: 3, date: '2025-06-01', amountCents: -30000 },
     ]);
-    expect(answer.smoothingRate).toBe(0.004);
     expect(answer.unreadableRows).toEqual([
       { tab: 'Sessions + Summary', row: 2, reason: 'hours is missing' },
     ]);
   });
 
-  it('says when the sheet was read, and that the data is made up', async () => {
-    const server = await startTestServer({}, { now: () => new Date('2026-12-26T18:30:00Z') });
+  it('works out the EWMA with the smoothing rate in the sheet', async () => {
+    const seed = { sessions: [['2025-01-03', 4, 200], ['2025-01-04', 5, 100]] };
+    const last = async (smoothingRate: number) => {
+      const server = await startTestServer({ ...seed, smoothingRate });
+      return (await server.getJson<ResultsAnswer>(results)).stats.points.at(-1)!.ewmaCents;
+    };
+    // (100a + 50(1 − a)) / (5a + (1 − a)), in dollars
+    expect(await last(0.5)).toBe(2500);
+    expect(await last(0.004)).toBe(4941);
+  });
+
+  it('says that the data is made up', async () => {
+    const server = await startTestServer();
 
     const answer = await server.getJson<ResultsAnswer>(results);
 
-    expect(answer.readAt).toBe('2026-12-26T18:30:00.000Z');
     expect(answer.madeUp).toBe(true);
   });
 

@@ -2,7 +2,8 @@
 import { Component, computed, input } from '@angular/core';
 import type { InRow, Transfer } from '../sheet/index.ts';
 import { inDateOrder } from '../stats/index.ts';
-import { describeEntry, formatDate, formatMoney } from './format.ts';
+import { describeEntry } from './entry-kinds.ts';
+import { formatDate, formatMoney } from './format.ts';
 
 @Component({
   selector: 'transfer-list',

@@ -1,7 +1,7 @@
 // The rules for a row's typed cells: what makes a readable Session or Transfer, what a
 // blank row is, and what an unreadable one says is wrong. Every ResultsSheet uses these,
 // so a row means the same whichever sheet it is in.
-import type { CalendarDate, Cents, Session, Transfer } from './index.ts';
+import { TABS, type CalendarDate, type Cents, type InRow, type Session, type Tab, type Transfer, type UnreadableRow } from './index.ts';
 
 /**
  * A typed cell: a number, text, or null when empty. A date is `YYYY-MM-DD` text here,
@@ -27,7 +27,7 @@ export interface RowRules<T> {
   same(a: T, b: T): boolean;
 }
 
-export const sessionRow: RowRules<Session> = {
+const sessionRow: RowRules<Session> = {
   read([date, hours, result]) {
     const cells = [date, hours, result];
     return reading(cells, [dateFault(date), hoursFault(hours), numberFault('Result', result)], () => ({
@@ -40,7 +40,7 @@ export const sessionRow: RowRules<Session> = {
   same: (a, b) => a.date === b.date && a.hours === b.hours && a.resultCents === b.resultCents,
 };
 
-export const transferRow: RowRules<Transfer> = {
+const transferRow: RowRules<Transfer> = {
   read([date, amount]) {
     return reading([date, amount], [dateFault(date), numberFault('amount', amount)], () => ({
       date: date as CalendarDate,
@@ -53,6 +53,22 @@ export const transferRow: RowRules<Transfer> = {
 
 /** The rules for each tab. */
 export const rowRules = { sessions: sessionRow, transfers: transferRow } as const;
+
+/** The readable ones of some rows, of which the first is row `first`. */
+export function readable<T>(rules: RowRules<T>, rows: readonly RawRow[], first: number): InRow<T>[] {
+  return rows.flatMap((cells, i) => {
+    const reading = rules.read(cells);
+    return reading.kind === 'readable' ? [{ row: first + i, ...reading.value }] : [];
+  });
+}
+
+/** The unreadable ones, as the player is told of them. */
+export function unreadable(tab: Tab, rows: readonly RawRow[], first: number): UnreadableRow[] {
+  return rows.flatMap((cells, i) => {
+    const reading = rowRules[tab].read(cells);
+    return reading.kind === 'unreadable' ? [{ tab: TABS[tab], row: first + i, reason: reading.reason }] : [];
+  });
+}
 
 /** Whether a row has nothing typed in it. */
 export const isBlank = (cells: readonly (RawCell | undefined)[]): boolean => cells.every(isEmpty);

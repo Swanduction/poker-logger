@@ -1,5 +1,10 @@
-// Moving about the page and reading what it shows, shared by the browser tests.
+// Moving about the page, filling its forms and reading what it shows, shared by the browser
+// tests.
 import { expect, type Locator, type Page } from '@playwright/test';
+import type { App } from './serve.ts';
+
+/** Late in the evening of 26 December 2026 in Denver, when it is already the 27th in UTC. */
+export const LATE_EVENING = new Date('2026-12-27T05:30:00Z');
 
 /** The value beside a figure's label. */
 export const figure = (page: Page, label: string): Locator =>
@@ -15,3 +20,34 @@ export const cells = async (table: Locator): Promise<string[][]> => {
   const rows = await table.locator('tbody tr').all();
   return Promise.all(rows.map((row) => row.getByRole('cell').allInnerTexts()));
 };
+
+export const button = (within: Page | Locator, name: string): Locator => within.getByRole('button', { name, exact: true });
+export const field = (page: Page, name: string): Locator => page.getByRole('textbox', { name });
+
+/** Taps a Period; `Custom` opens the form for its dates. */
+export const choose = (page: Page, period: string): Promise<void> =>
+  page.getByRole('group', { name: 'Period' }).getByRole('button', { name: period }).click();
+
+/** The page's word that a save landed. */
+export const saved = (page: Page): Locator => page.getByRole('status').filter({ hasText: 'Saved:' });
+
+/** Opens the form for a new Session, whose date is today, and fills in the rest. */
+export async function fillSession(page: Page, hours: string, how: 'Won' | 'Lost', result: string): Promise<void> {
+  await page.getByRole('link', { name: 'Add Session' }).click();
+  await field(page, 'Hours').fill(hours);
+  await page.getByRole('radio', { name: how }).check();
+  await field(page, 'Result').fill(result);
+}
+/** The Session most tests add, and the page's words for it on LATE_EVENING. */
+export const fillLost = (page: Page): Promise<void> => fillSession(page, '4.5', 'Lost', '150');
+export const LOST = 'Dec 26, 2026, 4.5 hours, −$150';
+
+/** Whether a request adds or edits. */
+export const isWrite = ({ method }: { method: string }): boolean => method !== 'GET';
+
+/** The server starts again with the other kind of sheet, as after the switch to the player's own. The page isn't told. */
+export async function switchTo(app: App, { madeUp }: { madeUp: boolean }): Promise<void> {
+  await app.stop();
+  Object.assign(app.sheet, { madeUp });
+  await app.start();
+}

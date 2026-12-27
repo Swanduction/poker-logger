@@ -3,10 +3,11 @@
 // dates in 1999. The copy's own values are real: tests here compare them inside, and
 // report cell addresses and column names only.
 import { chromium } from '@playwright/test';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { ResultsAnswer } from '../../src/server/answers.ts';
-import { startServer } from '../../src/server/server.ts';
 import { TABS } from '../../src/sheet/index.ts';
+import { cell } from '../google-cell.ts';
+import { LOGIN, serve } from '../harness.ts';
 import { runMain } from '../main-process.ts';
 import { describeSheetContract } from '../sheet-contract.ts';
 import { SHOWN } from './reporter.ts';
@@ -159,50 +160,48 @@ describe('Nothing else changes', () => {
   });
 });
 
+// The app's own code on an invented tab: on the way to Google and back, its fetch swaps
+// the names the app knows for this tab's.
+const TITLE = `${EXTRA_TAB} 1`;
+const TABLE = 'PokerLoggerTestTable';
+
+function sheetOn(tab: keyof typeof TABS) {
+  const statuses: number[] = [];
+  const sheet = createGoogleSheet({
+    ...settings,
+    fetch: async (input, init) => {
+      const url = new URL(String(input));
+      if (url.hostname !== 'sheets.googleapis.com') return copy.guarded(url, init);
+      const ranges = url.searchParams.getAll('ranges');
+      url.searchParams.delete('ranges');
+      for (const range of ranges) url.searchParams.append('ranges', range.replace(TABS[tab], TITLE));
+      const body = typeof init?.body === 'string' ? init.body.replaceAll(TABS[tab], TITLE) : init?.body;
+      const res = await copy.guarded(url, { ...init, body });
+      if (init?.method === 'POST') statuses.push(res.status);
+      const text = (await res.text()).replaceAll(TITLE, TABS[tab]).replaceAll(TABLE, 'Sessions');
+      return new Response(text, { status: res.status });
+    },
+  });
+  return { sheet, statuses };
+}
+
+/** Adds a tab that is exactly as long as its rows. */
+async function addFullTab(rows: (string | number)[][], columnCount: number, table: boolean) {
+  const sheetId = 987_654_321;
+  const values = rows.map((cells) => ({
+    values: cells.map((c) => cell(c) ?? {}),
+  }));
+  const range = { sheetId, startRowIndex: 0, endRowIndex: rows.length, startColumnIndex: 0, endColumnIndex: 9 };
+  await copy.write([
+    { addSheet: { properties: { sheetId, title: TITLE, gridProperties: { rowCount: rows.length, columnCount } } } },
+    { updateCells: { start: { sheetId, rowIndex: 0, columnIndex: 0 }, rows: values, fields: 'userEnteredValue' } },
+    ...(table ? [{ addTable: { table: { name: TABLE, range } } }] : []),
+  ]);
+}
+
+const tabNow = async () => (await copy.snapshot()).tabs.find((t) => t.title === TITLE)!;
+
 describe('A tab with no free row left', () => {
-  // The app's own code on an invented tab: on the way to Google and back, its fetch swaps
-  // the names the app knows for this tab's.
-  const TITLE = `${EXTRA_TAB} 1`;
-  const TABLE = 'PokerLoggerTestTable';
-
-  function sheetOn(tab: keyof typeof TABS) {
-    const statuses: number[] = [];
-    const sheet = createGoogleSheet({
-      ...settings,
-      fetch: async (input, init) => {
-        const url = new URL(String(input));
-        if (url.hostname !== 'sheets.googleapis.com') return copy.guarded(url, init);
-        const ranges = url.searchParams.getAll('ranges');
-        url.searchParams.delete('ranges');
-        for (const range of ranges) url.searchParams.append('ranges', range.replace(TABS[tab], TITLE));
-        const body = typeof init?.body === 'string' ? init.body.replaceAll(TABS[tab], TITLE) : init?.body;
-        const res = await copy.guarded(url, { ...init, body });
-        if (init?.method === 'POST') statuses.push(res.status);
-        const text = (await res.text()).replaceAll(TITLE, TABS[tab]).replaceAll(TABLE, 'Sessions');
-        return new Response(text, { status: res.status });
-      },
-    });
-    return { sheet, statuses };
-  }
-
-  /** Adds a tab that is exactly as long as its rows. */
-  async function addFullTab(rows: (string | number)[][], columnCount: number, table: boolean) {
-    const sheetId = 987_654_321;
-    const values = rows.map((cells) => ({
-      values: cells.map((c) => ({
-        userEnteredValue: typeof c === 'number' ? { numberValue: c } : c.startsWith('=') ? { formulaValue: c } : { stringValue: c },
-      })),
-    }));
-    const range = { sheetId, startRowIndex: 0, endRowIndex: rows.length, startColumnIndex: 0, endColumnIndex: 9 };
-    await copy.write([
-      { addSheet: { properties: { sheetId, title: TITLE, gridProperties: { rowCount: rows.length, columnCount } } } },
-      { updateCells: { start: { sheetId, rowIndex: 0, columnIndex: 0 }, rows: values, fields: 'userEnteredValue' } },
-      ...(table ? [{ addTable: { table: { name: TABLE, range } } }] : []),
-    ]);
-  }
-
-  const tabNow = async () => (await copy.snapshot()).tabs.find((t) => t.title === TITLE)!;
-
   it('gets one for a Session', async () => {
     const formulas = (row: number) => [`=C${row}/B${row}`, `=D${row}`, `=C${row}`, `=SUM($B$2:B${row})`, `=D${row}`, `=D${row}`];
     await addFullTab(
@@ -240,13 +239,27 @@ describe('A tab with no free row left', () => {
   });
 });
 
+describe('A tab of Transfers', () => {
+  it('with only its header gets a first one that looks like a date and money', async () => {
+    await addFullTab([['Date', 'Amount']], 6, false);
+
+    expect(await sheetOn('transfers').sheet.addTransfer(transfer).catch((err: Error) => err.message)).toEqual({ kind: 'added', added: { row: 2, ...transfer } });
+
+    const { cells } = await tabNow();
+    expect([cells.A2, cells.B2].map((c) => (c?.userEnteredFormat as { numberFormat?: { type?: string } } | undefined)?.numberFormat?.type)).toEqual(['DATE', 'CURRENCY']);
+  });
+
+  it('that is not there is named, by what Google says of it', async () => {
+    const { sheet, statuses } = sheetOn('transfers');
+    const message = await sheet.addTransfer(transfer).then(() => 'added', (err: Error) => err.message);
+    expect({ message, statuses }).toEqual({ message: 'The sheet has no tab named "Withdrawals/Deposits". Give the tab that name again.', statuses: [] });
+  });
+});
+
 describe("The app's figures", () => {
   it("are the sheet's own, to the cent or the precision shown", async () => {
-    const login = 'player@example.com';
-    const server = await startServer({ sheet: copy.sheet, access: { login } });
-    onTestFinished(() => server.close());
-    const answer = await fetch(`${server.url}/api/results`, { headers: { 'tailscale-user-login': login } });
-    const { sessions, unreadableRows, stats } = (await answer.json()) as ResultsAnswer;
+    const server = await serve(copy.sheet);
+    const { sessions, unreadableRows, stats } = await server.getJson<ResultsAnswer>('/api/results');
     const [summary, rows] = [await copy.summary(), await copy.rows('sessions', 2, last.sessions)];
 
     const wrong: string[] = [];
@@ -274,6 +287,11 @@ describe("The app's figures", () => {
       compare(`EWMA in row ${row}`, points.get(row)!.ewmaCents, effective[4], 100, HALF_CENT);
       compare(`running Profit in row ${row}`, points.get(row)!.runningProfitCents, effective[5], 100, HALF_CENT);
     }
+    // The sheet's covers the last 1,000 hours by row, so it is the app's only with every row in date order.
+    const rate = stats.lastThousandHoursRateCents;
+    const covered = outOfOrder >= 0 ? 'not compared: the rows are not in date order' : rate === null ? 'not compared: no more than 1,000 hours are played' : 'compared too';
+    if (covered === 'compared too') compare('Last-1,000-Hours Rate', rate, rows.at(-1)?.effective[7], 100, HALF_CENT);
+    console.log(`${SHOWN}the Last-1,000-Hours Rate was ${covered}`);
     const stopped = outOfOrder < 0 ? 'the last row' : `row ${leading.at(-1)?.row ?? 1}, since row ${byRow[outOfOrder]!.row} is dated after a row below it`;
     console.log(`${SHOWN}compared 6 totals, and EWMA and running Profit in ${leading.length} of ${byRow.length} rows, up to ${stopped}; ${unreadableRows.length} rows are unreadable`);
     if (leading.length === 0) throw new SafeError('no row could be compared');
@@ -283,17 +301,16 @@ describe("The app's figures", () => {
 
 describe('The app on the copy', () => {
   it('lists its Sessions, and does not say "Made-up data"', async () => {
-    const login = 'player@example.com';
     const url = await runMain({
       POKER_LOGGER_PORT: '0',
-      POKER_LOGGER_LOGIN: login,
+      POKER_LOGGER_LOGIN: LOGIN,
       POKER_LOGGER_SHEET: 'google',
       POKER_LOGGER_SHEET_ID: settings.sheetId,
       POKER_LOGGER_GOOGLE_KEY_FILE: settings.keyFile,
     }).url;
     const browser = await chromium.launch();
     try {
-      const page = await browser.newPage({ extraHTTPHeaders: { 'tailscale-user-login': login } });
+      const page = await browser.newPage({ extraHTTPHeaders: { 'tailscale-user-login': LOGIN } });
       await page.goto(`${url}/#sessions`);
       const rows = page.locator('session-list tbody tr');
       await rows.first().waitFor();

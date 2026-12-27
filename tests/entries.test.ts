@@ -303,6 +303,79 @@ describe('Writes that arrive together', () => {
   });
 });
 
+describe('A request the browser sends again by itself, because the connection died before an answer', () => {
+  const session: Session = { date: '2026-01-10', hours: 4, resultCents: 20000 };
+  const start = () => startTestServer({ sessions: [['2026-01-10', 4, 200]], transfers: [['2026-12-20', 500]] }, { now });
+  const sendId = 'made-up-send-1';
+
+  it.each([
+    ['a plain add', 'POST', '/sessions', lost, 'added'],
+    ['"Save anyway"', 'POST', '/transfers', { ...moneyIn, addAnyway: true }, 'added'],
+    ['an edit', 'PUT', '/sessions/2', { expected: session, to: lost }, 'edited'],
+  ])('is written once and gets the first one’s answer, before and after that came: %s', async (_, method, path, body, kind) => {
+    const server = await start();
+    const held = server.sheet.holdNext('write');
+    const sendIt = () => send<{ kind: string }>(server, method, path, { ...body, sendId });
+
+    const first = sendIt();
+    await held.reached;
+    const whileRunning = sendIt();
+    await server.getJson('/api/results'); // by now the server has it too
+    held.release();
+
+    expect((await first).body.kind).toBe(kind);
+    expect(await whileRunning).toEqual(await first);
+    expect(await sendIt()).toEqual(await first);
+    expect(server.sheet.writes).toBe(1);
+  });
+
+  it('gets the same answer while the first still waits for its turn', async () => {
+    const server = await start();
+    const held = server.sheet.holdNext('write');
+    const before = addSession(server, session);
+    const other = addTransfer(server, { ...moneyIn, amountCents: 1 });
+    await held.reached;
+
+    const waiting = [1, 2].map(() => addSession(server, { ...lost, addAnyway: true, sendId }));
+    await server.getJson('/api/results');
+    held.release();
+
+    const [first, second] = await Promise.all(waiting);
+    await Promise.all([before, other]);
+    expect(first!.body.kind).toBe('added');
+    expect(second).toEqual(first);
+    expect(server.sheet.rows('sessions').filter(([date]) => date === lost.date)).toHaveLength(1);
+  });
+
+  it('gets the same failure, and writes nothing, whatever the sheet would say now', async () => {
+    for (const [how, kind] of [['did-not-happen', 'sheet-failed'], ['unknown-and-not-written', 'outcome-unknown']] as const) {
+      const server = await start();
+      server.sheet.failNext(how, 'write');
+      const first = await addSession(server, { ...lost, sendId });
+      expect(first).toMatchObject({ status: 500, body: { kind } });
+      expect(await addSession(server, { ...lost, sendId })).toEqual(first);
+      expect(server.sheet.writes).toBe(0);
+    }
+  });
+
+  it('is not what the player’s own second try is: that has an ID of its own, and is checked', async () => {
+    const server = await start();
+    expect((await addSession(server, { ...lost, sendId })).body.kind).toBe('added');
+    expect((await addSession(server, { ...lost, sendId: 'made-up-send-2' })).body.kind).toBe('matching');
+    expect((await addSession(server, { ...lost, addAnyway: true, sendId: 'made-up-send-3' })).body.kind).toBe('added');
+    expect(server.sheet.writes).toBe(2);
+  });
+
+  it('never gives one entry another’s answer, even under one ID', async () => {
+    const server = await start();
+    await addSession(server, { ...lost, sendId });
+    const other = { ...lost, hours: 5 };
+    expect((await addSession(server, { ...other, sendId })).body).toMatchObject({ kind: 'added', added: other });
+    expect((await addTransfer(server, { ...moneyIn, amountCents: 700, sendId })).body.kind).toBe('added');
+    expect(server.sheet.writes).toBe(3);
+  });
+});
+
 describe('When the sheet fails a write', () => {
   const session: Session = { date: '2026-01-10', hours: 4, resultCents: 20000 };
   const start = () => startTestServer({ sessions: [['2026-01-10', 4, 200]] }, { now });

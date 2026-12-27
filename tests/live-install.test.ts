@@ -20,6 +20,19 @@ describe('Installing', { timeout: 60_000 }, () => {
     expect(live.systemctlCalls()).toEqual(['daemon-reload', 'enable poker-logger-test']);
   });
 
+  it('leaves the app on made-up data, with the settings for a Google sheet written out but off', async () => {
+    const live = await liveCopy();
+    live.commit('first');
+    await live.run('install');
+
+    const lines = readFileSync(live.settings, 'utf8').split('\n');
+
+    expect(lines.filter((line) => /^POKER_LOGGER_(SHEET|GOOGLE)/.test(line))).toEqual(['POKER_LOGGER_SHEET=fake']);
+    for (const setting of ['POKER_LOGGER_SHEET=google', 'POKER_LOGGER_SHEET_ID=', 'POKER_LOGGER_GOOGLE_KEY_FILE=/home/']) {
+      expect(lines.filter((line) => line.startsWith(`#${setting}`)), setting).toHaveLength(1);
+    }
+  });
+
   it('writes a unit that names Node by a lasting path, comes back after a crash and is the live app', async () => {
     const live = await liveCopy();
     live.commit('first');
@@ -49,14 +62,10 @@ describe('Installing', { timeout: 60_000 }, () => {
     expect(mode(live.settings)).toBe('600');
   });
 
-  it('names a branch to update to while main lacks the app, and none once it has it', async () => {
+  it('names the update to run next', async () => {
     const live = await liveCopy();
-    live.git('commit', '--quiet', '--allow-empty', '-m', 'no app yet');
-    expect((await live.run('install')).output).toMatch(/^ {2}2\. Run \/\S+\/update --ref \S+$/m);
-
-    const merged = await liveCopy();
-    merged.commit('app');
-    expect((await merged.run('install')).output).toMatch(/^ {2}2\. Run \/\S+\/update$/m);
+    live.commit('app');
+    expect((await live.run('install')).output).toMatch(/^ {2}2\. Run \/\S+\/update$/m);
   });
 
   it('prints the enable-linger command only while lingering is off', async () => {

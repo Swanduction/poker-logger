@@ -1,6 +1,6 @@
 // How values are written on the page.
 import type { CalendarDate, Cents } from '../sheet/index.ts';
-import type { Entry } from './draft.ts';
+import { isCalendarDate } from '../sheet/rows.ts';
 
 const dateFormat = new Intl.DateTimeFormat('en-US', { dateStyle: 'medium', timeZone: 'UTC' });
 const wholeDollars = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
@@ -14,8 +14,7 @@ const hoursFormat = new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 })
  * is, so that a message about it can still be shown.
  */
 export function formatDate(date: CalendarDate): string {
-  const time = Date.parse(`${date}T00:00:00Z`);
-  return Number.isNaN(time) ? date : dateFormat.format(time);
+  return isCalendarDate(date) ? dateFormat.format(Date.parse(`${date}T00:00:00Z`)) : date;
 }
 
 /** `−$410`, `$0`, `$1,325.50`: cents only when there are some, and a true minus sign. */
@@ -57,11 +56,3 @@ export const formatMoment = (ms: number): string => momentFormat.format(ms);
 
 /** ` 2 times`, or nothing for once. */
 export const formatTimes = (count: number): string => (count > 1 ? ` ${count} times` : '');
-
-/** `Dec 26, 2026, 4.5 hours, −$150`; a Transfer has no hours. */
-export function describeEntry(entry: Entry): string {
-  const date = formatDate(entry.value.date);
-  if (entry.kind === 'transfer') return `${date}, ${formatMoney(entry.value.amountCents)}`;
-  const { hours, resultCents } = entry.value;
-  return `${date}, ${formatHours(hours)} ${hours === 1 ? 'hour' : 'hours'}, ${formatMoney(resultCents)}`;
-}

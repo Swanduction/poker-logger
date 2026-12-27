@@ -34,6 +34,13 @@ POKER_LOGGER_PORT={port}
 
 # fake: made-up data.
 POKER_LOGGER_SHEET=fake
+
+# Your own Google Sheet instead: docs/running-live.md, "Connect your Google Sheet". Put a #
+# before the line above, take it off these three and fill them in. The key's path must start
+# with /, not ~.
+#POKER_LOGGER_SHEET=google
+#POKER_LOGGER_SHEET_ID=
+#POKER_LOGGER_GOOGLE_KEY_FILE=/home/<you>/.config/poker-logger/live-key.json
 """
 
 # ConditionPathExists: before the first update there is nothing to start.
@@ -130,19 +137,6 @@ def check_linger():
         f"  loginctl enable-linger {user}")
 
 
-def update_command(live):
-    """The update to run next. Until the app is merged, main has nothing to run, so it
-    names this checkout's branch."""
-    command = os.path.join(HERE, "update")
-    app = "refs/remotes/origin/main:src/server/main.ts"
-    try:
-        quick("git", "-C", live.repo, "cat-file", "-e", app)
-        return command
-    except Failed:
-        branch = quick("git", "-C", HERE, "branch", "--show-current") or "<branch>"
-        return f"{command} --ref {branch}"
-
-
 def install():
     live = Live()
     os.makedirs(live.releases, exist_ok=True)
@@ -152,7 +146,7 @@ def install():
     make_service(live)
     say(f"\nInstalled in {live.dir}. Next:\n"
         f"  1. Set POKER_LOGGER_LOGIN in {live.settings}\n"
-        f"  2. Run {update_command(live)}")
+        f"  2. Run {os.path.join(HERE, 'update')}")
     check_linger()
 
 

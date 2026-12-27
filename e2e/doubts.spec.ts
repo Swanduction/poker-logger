@@ -1,15 +1,27 @@
 // A try to save whose outcome is unknown may be in the sheet. Whatever the player does
 // next, the page must say so until something settles it, opened again or open twice too:
 // first the sequences that once went wrong, then generated ones, then every pair of tries.
+//
+// DOUBTS_SEED plays other generated sequences than the suite's, and prints how often each
+// case came up; DOUBTS_SEQUENCES is how many of them, 100 by default.
 import type { Page, Request } from '@playwright/test';
+import type { RawRow } from '../src/sheet/rows.ts';
+import { button, field, fillLost, isWrite, LOST, open } from './reading.ts';
 import { expect, test, type App } from './serve.ts';
 
-test.use({
-  seed: {
-    sessions: [['2026-01-10', 4, 200], ['2026-03-10', 5, 100]],
-    transfers: [['2026-01-01', 1000]],
-  },
-});
+const SHEET = {
+  sessions: [['2026-01-10', 4, 200], ['2026-03-10', 5, 100]],
+  transfers: [['2026-01-01', 1000]],
+} as const;
+test.use({ seed: SHEET });
+
+/** Empties the sheet of all but these rows. */
+function resetSheet(app: App, only: { sessions?: readonly RawRow[]; transfers?: readonly RawRow[] }): void {
+  for (const tab of ['sessions', 'transfers'] as const) {
+    app.sheet.rows(tab).forEach((_, i) => app.sheet.changeRow(tab, i + 2, [null, null, null]));
+    app.sheet.putRows(tab, only[tab] ?? []);
+  }
+}
 
 test.beforeEach(async ({ page }) => {
   await page.clock.setFixedTime(new Date('2026-12-26T19:00:00Z'));
@@ -18,25 +30,14 @@ test.beforeEach(async ({ page }) => {
 });
 
 const main = (page: Page) => page.getByRole('main');
-const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true });
-const ADDED = 'Dec 26, 2026, 4.5 hours, −$150';
-
-async function typeSession(page: Page): Promise<void> {
-  await page.getByRole('link', { name: 'Add Session' }).click();
-  await page.getByRole('textbox', { name: 'Hours' }).fill('4.5');
-  await page.getByRole('radio', { name: 'Lost' }).check();
-  await page.getByRole('textbox', { name: 'Result' }).fill('150');
-}
 
 /** Adds the Session with an unknown outcome, which leaves it an Unsaved Entry on the first screen. */
 async function addInDoubt(page: Page, app: App, how: 'unknown-and-written' | 'unknown-and-not-written'): Promise<void> {
-  await typeSession(page);
+  await fillLost(page);
   app.sheet.failNext(how);
   await button(page, 'Save').click();
   await expect(main(page)).toContainText('It may have been saved:');
 }
-
-const isWrite = ({ method }: { method: string }) => method !== 'GET';
 
 test('A form closed while its retry has no answer leaves the doubt on the page', async ({ page, app }) => {
   await addInDoubt(page, app, 'unknown-and-written');
@@ -46,37 +47,37 @@ test('A form closed while its retry has no answer leaves the doubt on the page',
   await expect.poll(() => app.requests.filter(isWrite).length).toBe(2);
   await button(page, 'Close').click();
   await expect(page.locator('dl')).toBeVisible();
-  await expect(main(page)).toContainText(`It may have been saved: ${ADDED}`);
+  await expect(main(page)).toContainText(`It may have been saved: ${LOST}`);
 });
 
 test('A first try closed before its answer is shown as still saving', async ({ page, app }) => {
-  await typeSession(page);
+  await fillLost(page);
   const held = app.sheet.holdNext('write');
   await button(page, 'Save').click();
   await held.reached;
   await button(page, 'Close').click();
-  await expect(main(page)).toContainText(`Still saving: ${ADDED}`);
+  await expect(main(page)).toContainText(`Still saving: ${LOST}`);
   held.release();
-  await expect(main(page)).toContainText(`Saved: ${ADDED}`);
+  await expect(main(page)).toContainText(`Saved: ${LOST}`);
   await expect(main(page)).not.toContainText('Still saving');
 });
 
 test('Another form with the same values does not say "Not saved" of an add in doubt', async ({ page, app }) => {
   await addInDoubt(page, app, 'unknown-and-written');
-  await typeSession(page);
+  await fillLost(page);
   app.sheet.failNext('did-not-happen', 'write');
   await button(page, 'Save').click();
   await expect(main(page)).toContainText('The sheet could not be reached.');
-  await expect(main(page)).toContainText(`It may have been saved: ${ADDED}`);
-  await expect(main(page)).toContainText(`Didn’t go through: ${ADDED}`);
+  await expect(main(page)).toContainText(`It may have been saved: ${LOST}`);
+  await expect(main(page)).toContainText(`Didn’t go through: ${LOST}`);
   await expect(main(page)).not.toContainText('Not saved');
 });
 
 test('Another form with the same values does not say "Not saved" of an edit in doubt', async ({ page, app }) => {
   const editRow3 = async () => {
-    await page.getByRole('navigation').getByRole('link', { name: 'Sessions' }).click();
+    await open(page, 'Sessions');
     await page.locator('a[href$="#edit-session-3"]').click();
-    await page.getByRole('textbox', { name: 'Hours' }).fill('6');
+    await field(page, 'Hours').fill('6');
   };
   await editRow3();
   app.sheet.failNext('unknown-and-not-written');
@@ -100,9 +101,9 @@ test('Another form with the same values does not say "Not saved" of an edit in d
 
 test('An add in doubt that is entered again and added is no longer in doubt', async ({ page, app }) => {
   await addInDoubt(page, app, 'unknown-and-not-written');
-  await typeSession(page);
+  await fillLost(page);
   await button(page, 'Save').click();
-  await expect(main(page)).toContainText(`Saved: ${ADDED}`);
+  await expect(main(page)).toContainText(`Saved: ${LOST}`);
   await expect(main(page)).not.toContainText('may have been saved');
 });
 
@@ -110,7 +111,7 @@ const TRANSFER = 'Dec 26, 2026, $300';
 
 async function typeTransfer(page: Page): Promise<void> {
   await page.getByRole('radio', { name: 'Money in' }).check();
-  await page.getByRole('textbox', { name: 'Amount' }).fill('300');
+  await field(page, 'Amount').fill('300');
 }
 const addTransfer = async (page: Page) => {
   await page.getByRole('link', { name: 'Add Transfer' }).click();
@@ -118,7 +119,7 @@ const addTransfer = async (page: Page) => {
 };
 /** Opens the one Transfer and gives it the values that addTransfer adds. */
 const editTransfer = async (page: Page) => {
-  await page.getByRole('navigation').getByRole('link', { name: 'Transfers' }).click();
+  await open(page, 'Transfers');
   await page.locator('a[href$="#edit-transfer-2"]').click();
   await page.getByLabel('Date', { exact: true }).fill('2026-12-26');
   await typeTransfer(page);
@@ -240,7 +241,7 @@ test('An add that was not saved is kept, whatever becomes of an edit to the same
   await expect(main(page)).toContainText(`Saved: ${TRANSFER}`);
   await expect(edit).toBeVisible();
   await edit.click();
-  await expect(page.getByRole('textbox', { name: 'Amount' })).toHaveValue('300');
+  await expect(field(page, 'Amount')).toHaveValue('300');
   await button(page, 'Cancel').click();
   await button(page, 'Discard').click();
   await button(page, 'Yes, discard it').click();
@@ -257,7 +258,7 @@ test('An add that was not saved is kept, whatever becomes of an edit to the same
   await leaveFailingAdd();
   await expect(main(page)).not.toContainText('Not saved');
   await edit.click();
-  await expect(page.getByRole('textbox', { name: 'Amount' })).toHaveValue('300');
+  await expect(field(page, 'Amount')).toHaveValue('300');
 });
 
 test('An add that is saved leaves an edit to the same values on its way, when it is being sent again', async ({ page, app }) => {
@@ -372,6 +373,9 @@ interface ModelTry {
   /** Counts its changes, so that a try can be told from what it was. */
   version: number;
 }
+
+/** The address a ModelForm opened from an Unsaved Entry has. */
+const UNSAVED = 'an Unsaved Entry';
 
 interface ModelForm {
   address: string;
@@ -672,11 +676,6 @@ async function openTwice(page: Page): Promise<[Page, Page]> {
   return [page, other];
 }
 
-const SHEET = {
-  sessions: [['2026-01-10', 4, 200], ['2026-03-10', 5, 100]],
-  transfers: [['2026-01-01', 1000]],
-} as const;
-
 test('Whatever the player does, the page says what may have been saved, and only that', async ({ page, app }) => {
   test.setTimeout(180_000);
   const seed = Number(process.env.DOUBTS_SEED ?? 8);
@@ -687,6 +686,8 @@ test('Whatever the player does, the page says what may have been saved, and only
     doubts: 0, settled: 0, 'an add with an edit undecided': 0, 'on their way': 0, 'late together': 0, 'transfers in doubt': 0,
     kept: 0, 'kept with equal values': 0, dismissed: 0, discarded: 0, 'sent again': 0, 'opened again': 0, 'lost with its page': 0,
     'seen to by the other page': 0, 'a failed edit once more "Not saved"': 0,
+    // Of edits sent while another try is undecided: how they ended.
+    'an edit meanwhile saved': 0, 'an edit meanwhile refused': 0, 'an edit meanwhile unanswered': 0,
   };
   const pages = await openTwice(page);
 
@@ -695,16 +696,14 @@ test('Whatever the player does, the page says what may have been saved, and only
 
   /** The cases that have come up too seldom for the test to mean anything. */
   const tooSeldom = () =>
-    Object.entries(seen).filter(([what, times]) => times <= (what.startsWith('a failed') || what.startsWith('seen') ? 2 : 10));
+    Object.entries(seen).filter(([what, times]) => times <= (/^(a failed|seen|an edit)/.test(what) ? 2 : 10));
 
   // Which steps there are to pick from depends on what has loaded by then, so how often a rare
   // case comes up isn't fixed by the seed: it goes on for longer when one hasn't.
   for (let sequence = 0; sequence < sequences || (tooSeldom().length > 0 && sequence < 2 * sequences); sequence += 1) {
     app.answerNormally();
     await clearPhone(pages);
-    for (const tab of ['sessions', 'transfers'] as const) {
-      app.sheet.rows(tab).forEach((_, i) => app.sheet.changeRow(tab, i + 2, SHEET[tab][i] ?? [null, null, null]));
-    }
+    resetSheet(app, SHEET);
     const expected = new Expected();
     // Mostly one kind and one row, so that adds and edits keep meeting on the same values.
     const kind = pick(['session', 'transfer']);
@@ -725,10 +724,12 @@ test('Whatever the player does, the page says what may have been saved, and only
       // An edit that fails for certain while another try is undecided is rare, and matters.
       const isEdit = 'form' in by && by.form.row !== 'a';
       const undecided = expected.tries.some((t) => t.unknown || t.from !== null);
-      const how = isEdit && undecided && random() < 0.5 ? 'did-not-happen' : pick(['ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'did-not-happen', 'did-not-happen', 'unknown-and-written', 'unknown-and-written',
+      const meanwhile = isEdit && undecided;
+      const how = meanwhile ? pick(['did-not-happen', 'did-not-happen', 'did-not-happen', 'did-not-happen', 'did-not-happen', 'ok', 'ok',
+        'unknown-and-written', 'unknown-and-not-written', '403', 'no answer'] as const) : pick(['ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'ok', 'did-not-happen', 'did-not-happen', 'unknown-and-written', 'unknown-and-written',
         'unknown-and-written', 'unknown-and-not-written', 'unknown-and-not-written', '403', '502', 'no answer'] as const);
       const never = how === 'no answer' && unanswered < 2; // Chromium has six connections to a server
-      const isLate = !never && late.size < 2 && random() < 0.7;
+      const isLate = !never && !(meanwhile && how === '403') && late.size < 2 && random() < 0.7;
       let held: { release(): void }[] = [];
       if (never) app.leaveUnanswered(isWrite);
       else if (isLate) held = app.holdAnswers(isWrite);
@@ -759,7 +760,10 @@ test('Whatever the player does, the page says what may have been saved, and only
         const body = await response.json().catch(() => ({}));
         if (response.status() === 500) failureWaits = false;
         answered(body.kind, response.status());
+        seen['an edit meanwhile saved'] += Number(meanwhile && body.kind === 'edited');
+        seen['an edit meanwhile refused'] += Number(meanwhile && response.status() === 403);
       };
+      seen['an edit meanwhile unanswered'] += Number(meanwhile && never);
       if (never) unanswered += 1;
       else if (isLate) late.set(finish, at);
       else await finish();
@@ -834,7 +838,7 @@ test('Whatever the player does, the page says what may have been saved, and only
           if (card.buttons.includes('Edit')) {
             can(`edit ${entry.words}`, 3, async () => {
               await tap('Edit')();
-              expected.open(at, 'an Unsaved Entry', entry);
+              expected.open(at, UNSAVED, entry);
               const [first] = (await look(it)).typed;
               expect(entry.words, 'what was typed').toContain(entry.words.includes('hours') ? `${first} hours` : `$${first}`);
             });
@@ -868,6 +872,7 @@ test('Whatever the player does, the page says what may have been saved, and only
         if (leave !== undefined) {
           can(leave, shown.saving ? 6 : 2, async () => {
             await click(it, 'entry-form .actions button', leave);
+            if (leave === 'Don’t save' && form.address === UNSAVED) await click(it, 'entry-form .actions button', 'Yes, discard it');
             expected.leave(at);
             if (leave === 'Don’t save') expected.drop(form.its!);
           });
@@ -990,7 +995,8 @@ test('What the page says of one try, whatever becomes of another of the same val
   const pages = await openTwice(page);
   const [, otherPage] = pages;
 
-  const open = async (form: Form) => {
+  /** As addTransfer and editTransfer do, but by script: there are 96 cases. */
+  const openForm = async (form: Form) => {
     if (form === 'add') await click(page, '.add-links a', 'Add Transfer');
     else await click(page, `td a[href="#edit-transfer-${form.at(-1)}"]`);
     await typeShared(page, true);
@@ -1013,7 +1019,7 @@ test('What the page says of one try, whatever becomes of another of the same val
     await expect.poll(() => app.requests.slice(before).some(isWrite), { intervals: [2, 5] }).toBe(true);
     app.answerNormally();
   };
-  /** Saves, leaves the form, and only then lets the answer come. */
+  /** Saves, leaves the form, and only then lets the answer come, by script too. */
   const saveAndLeave = async (fail: 'did-not-happen' | 'unknown-and-not-written') => {
     app.sheet.failNext(fail, 'write');
     const held = app.holdAnswers(isWrite);
@@ -1082,18 +1088,16 @@ test('What the page says of one try, whatever becomes of another of the same val
     for (const [end, ...expected] of lines) {
       for (const [i, answer] of ends.entries()) {
         const [cell, name] = [expected[i]!, `${one} ${end}, then ${other} ${answer}`];
-        app.sheet.rows('transfers').forEach((_, row) => app.sheet.changeRow('transfers', row + 2, [null, null]));
-        app.sheet.changeRow('transfers', 2, ['2026-01-01', 1000]);
-        app.sheet.putRows('transfers', [['2026-01-02', 500]]);
+        resetSheet(app, { transfers: [...SHEET.transfers, ['2026-01-02', 500]] });
         await clearPhone(pages);
         for (const it of pages) {
           await it.goto('/#transfers');
           await expect(it.locator('td a').first()).toBeVisible();
         }
-        await open(one);
+        await openForm(one);
         await first[end as End]!(one);
         if (other !== 'add') await click(page, 'nav a', 'Transfers');
-        await open(other);
+        await openForm(other);
         await second[answer as End]!(other);
 
         const intervals = [2, 5, 10, 20, 50];

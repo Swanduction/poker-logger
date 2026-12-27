@@ -56,6 +56,19 @@ describe("The fake sheet's failures", () => {
     expect(sheet.writes).toBe(rows.length);
   });
 
+  it.each([
+    ['unknown-and-not-written', 'did-not-happen'],
+    ['did-not-happen', 'unknown-and-not-written'],
+  ] as const)('fails calls in the order asked for: %s, then %s', async (...asked) => {
+    const sheet = createFakeSheet();
+    for (const how of asked) sheet.failNext(how, 'write');
+
+    const failed = [];
+    for (const _ of asked) failed.push(await sheet.addSession(session).catch((err: SheetError) => err.failure));
+
+    expect(failed).toEqual(asked.map((how) => (how === 'did-not-happen' ? how : 'outcome-unknown')));
+  });
+
   it('can fail an edit with the row written', async () => {
     const sheet = createFakeSheet({ transfers: [['2025-01-01', 10]] });
     sheet.failNext('unknown-and-written');

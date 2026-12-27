@@ -1,17 +1,11 @@
 // Bad signal: adds kept on the phone as Unsaved Entries until the player sees to them, and
 // the app opening with the last figures it loaded while the PC can't be reached. What the
 // page says of tries with equal values is e2e/doubts.spec.ts.
-import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import type { Locator, Page } from '@playwright/test';
-import { BUILT_PAGE_DIR } from '../src/server/server.ts';
 import { sidewaysOverflow } from './layout.ts';
-import { cells, figure, open } from './reading.ts';
+import { renamedScript, titled, withNextBuild } from './next-build.ts';
+import { button, cells, choose, field, figure, fillLost, fillSession, isWrite, LATE_EVENING, LOST, open, saved, switchTo } from './reading.ts';
 import { expect, test, type App } from './serve.ts';
-
-/** Late in the evening of 26 December 2026 in Denver. */
-const LATE_EVENING = new Date('2026-12-27T05:30:00Z');
 
 test.use({
   seed: {
@@ -20,18 +14,13 @@ test.use({
   },
 });
 
-const button = (within: Page | Locator, name: string): Locator => within.getByRole('button', { name, exact: true });
-const field = (page: Page, name: string): Locator => page.getByRole('textbox', { name });
 /** The part of the first screen that holds the Unsaved Entries. */
 const kept = (page: Page): Locator => page.getByRole('region', { name: 'Kept on this phone' });
 /** One Unsaved Entry, by its words. */
 const entry = (page: Page, words: string): Locator => kept(page).getByRole('alert').filter({ hasText: words });
-const saved = (page: Page): Locator => page.getByRole('status').filter({ hasText: 'Saved:' });
 const main = (page: Page): Locator => page.getByRole('main');
-const isWrite = ({ method }: { method: string }) => method !== 'GET';
 const writes = (app: App) => app.requests.filter(isWrite).length;
 
-const LOST = 'Dec 26, 2026, 4.5 hours, −$150';
 const WON = 'Dec 26, 2026, 2 hours, $80';
 
 async function start(page: Page): Promise<void> {
@@ -47,14 +36,6 @@ async function anotherPage(page: Page): Promise<Page> {
   await other.goto('/');
   return other;
 }
-
-async function fillSession(page: Page, hours: string, how: 'Won' | 'Lost', result: string): Promise<void> {
-  await page.getByRole('link', { name: 'Add Session' }).click();
-  await field(page, 'Hours').fill(hours);
-  await page.getByRole('radio', { name: how }).check();
-  await field(page, 'Result').fill(result);
-}
-const fillLost = (page: Page) => fillSession(page, '4.5', 'Lost', '150');
 
 /** Adds the lost Session, which fails for certain. */
 async function failLost(page: Page, app: App): Promise<void> {
@@ -263,6 +244,30 @@ test.describe('An Unsaved Entry', () => {
     await expect(entry(page, 'Dec 26, 2026, 5 hours, −$150')).toContainText('Not saved:');
   });
 
+  test('that matches a row after an edit is discarded from its form only after a confirmation', async ({ page, app }) => {
+    app.sheet.putRows('sessions', [['2026-12-26', 5, -150]]);
+    await failLost(page, app);
+    await button(entry(page, LOST), 'Edit').click();
+    await field(page, 'Hours').fill('5');
+    await button(page, 'Save').click();
+    const form = page.getByRole('form');
+    await button(form, 'Don’t save').click();
+    await expect(form).toContainText('Discard it? It goes from this phone.');
+    await button(form, 'Keep it').click();
+    await expect(button(form, 'Save anyway')).toBeVisible();
+    await open(page, 'Figures');
+    const five = entry(page, 'Dec 26, 2026, 5 hours, −$150');
+    await expect(five).toBeVisible();
+
+    await button(five, 'Edit').click();
+    await button(page, 'Save').click();
+    await button(form, 'Don’t save').click();
+    await button(form, 'Yes, discard it').click();
+    await expect(figure(page, 'Profit')).toBeVisible();
+    await expect(kept(page)).toBeHidden();
+    expect(app.sheet.writes).toBe(0);
+  });
+
   test('is discarded only after a confirmation', async ({ page, app }) => {
     await failLost(page, app);
     await button(entry(page, LOST), 'Discard').click();
@@ -300,15 +305,7 @@ test.describe('An Unsaved Entry', () => {
   test('is kept when the app updates, and the next opening uses the new version', async ({ page, app }) => {
     await installed(page);
     await failLost(page, app);
-    const build = mkdtempSync(join(tmpdir(), 'poker-logger-e2e-'));
-    try {
-      // As a real build would: another page that names a script with another name.
-      cpSync(BUILT_PAGE_DIR, build, { recursive: true });
-      const index = readFileSync(join(build, 'index.html'), 'utf8');
-      const script = /src="(main-\w+\.js)"/.exec(index)![1]!;
-      cpSync(join(build, script), join(build, 'main-ABCD2345.js'));
-      rmSync(join(build, script));
-      writeFileSync(join(build, 'index.html'), index.replace(script, 'main-ABCD2345.js').replace(/<title>.*<\/title>/, '<title>Next build</title>'));
+    await withNextBuild((index, dir) => titled(renamedScript(index, dir, 'ABCD2345'), 'Next build'), async (build) => {
       await app.stop();
       await app.start({ pageDir: build });
 
@@ -324,9 +321,7 @@ test.describe('An Unsaved Entry', () => {
       await page.reload();
       await expect(page).toHaveTitle('Next build');
       await expect(entry(page, LOST)).toBeVisible();
-    } finally {
-      rmSync(build, { recursive: true, force: true });
-    }
+    });
   });
 });
 
@@ -574,12 +569,6 @@ test('Coming back to the app loads its figures afresh, and sends no entry', asyn
 });
 
 test.describe('When the app switches between made-up data and the player’s own sheet', () => {
-  /** The server starts again with the other kind of sheet. The page isn't told. */
-  async function switchTo(app: App, { madeUp }: { madeUp: boolean }): Promise<void> {
-    await app.stop();
-    Object.assign(app.sheet, { madeUp });
-    await app.start();
-  }
   const label = (page: Page) => page.getByText('Made-up data', { exact: true });
 
   for (const [from, madeUp, why] of [
@@ -588,9 +577,7 @@ test.describe('When the app switches between made-up data and the player’s own
   ] as const) {
     test.describe(`from ${from}`, () => {
       test.beforeEach(async ({ page, app }) => {
-        Object.assign(app.sheet, { madeUp });
-        await app.stop();
-        await app.start();
+        await switchTo(app, { madeUp });
         await start(page);
       });
 
@@ -717,27 +704,88 @@ test.describe('When the app switches between made-up data and the player’s own
   });
 });
 
+test.describe('An entry saved before this phone has loaded anything', () => {
+  /** Opens the app for the first time, its figures unanswered, and saves the lost Session. */
+  async function saveUnseen(page: Page, app: App, madeUp: boolean): Promise<void> {
+    await switchTo(app, { madeUp });
+    await page.clock.setFixedTime(LATE_EVENING);
+    app.leaveUnanswered(({ method, url }) => method === 'GET' && url.includes('/api'));
+    await page.goto('/');
+    await expect(page.getByText('Loading…')).toBeVisible();
+    await fillLost(page);
+    await button(page, 'Save').click();
+    await expect.poll(() => writes(app)).toBe(1);
+  }
+
+  test('is not refused for good: once the page shows the player’s own sheet, they can say it is for it', async ({ page, app }) => {
+    await saveUnseen(page, app, false);
+    await expect(entry(page, LOST)).toContainText('Not saved:');
+    await expect(entry(page, LOST)).toContainText('does not say which sheet it is for');
+    // Not asked while the page doesn't know which sheet it shows either.
+    await page.reload();
+    await expect(button(entry(page, LOST), 'Retry')).toBeVisible();
+
+    app.answerNormally();
+    await page.reload();
+    await expect(figure(page, 'Profit')).toHaveText('$300');
+    await expect(entry(page, LOST)).toContainText('The app now shows your own sheet. Is this Session for it?');
+    expect(app.sheet.writes).toBe(0);
+    await button(entry(page, LOST), 'Yes, save it').click();
+    await expect(saved(page)).toContainText(LOST);
+    await expect(kept(page)).toBeHidden();
+    expect(app.sheet.rows('sessions').slice(2)).toEqual([['2026-12-26', 4.5, -150]]);
+  });
+
+  test('is saved at once when the data is made up', async ({ page, app }) => {
+    await saveUnseen(page, app, true);
+    await expect(saved(page)).toContainText(LOST);
+    expect(app.sheet.rows('sessions')).toHaveLength(3);
+  });
+});
+
 test('A save with no answer after 35 seconds may have been saved', async ({ page, app }) => {
   await page.clock.install({ time: LATE_EVENING });
   await page.goto('/');
   await expect(figure(page, 'Profit')).toHaveText('$300');
   await fillLost(page);
   app.leaveUnanswered(isWrite);
+  // The clock stands still from before the tap, so that the 35 seconds are counted to the tenth.
+  await page.clock.pauseAt(new Date(LATE_EVENING.getTime() + 60_000));
   await button(page, 'Save').click();
   await expect.poll(() => writes(app)).toBe(1);
-  await page.clock.pauseAt(new Date(LATE_EVENING.getTime() + 30_000));
-  await expect(button(page, 'Saving…')).toBeVisible();
-  await page.clock.runFor(4_000);
-  await expect(button(page, 'Saving…')).toBeVisible();
-  await page.clock.runFor(4_000);
+  // The page can't redraw meanwhile, so the request itself tells.
+  let gaveUp = false;
+  page.on('requestfailed', () => (gaveUp = true));
+  await page.clock.runFor(34_900);
+  await page.waitForTimeout(200);
+  expect(gaveUp).toBe(false);
+  await page.clock.runFor(200);
+  await expect.poll(() => gaveUp).toBe(true);
   await page.clock.resume(); // the page needs its timers to show what came of it
   await expect(entry(page, LOST)).toContainText('It may have been saved:');
   await expect(entry(page, LOST)).toContainText('Your PC did not answer in time.');
 });
 
+test('A second try while the first may still land is refused, still in doubt, and finds it afterwards', async ({ page, app }) => {
+  await start(page);
+  await fillLost(page);
+  const open = app.sheet.leaveNextOpen();
+  await button(page, 'Save').click();
+  await expect(entry(page, LOST)).toContainText('It may have been saved:');
+
+  await button(entry(page, LOST), 'Retry').click();
+  await expect(entry(page, LOST)).toContainText('An earlier save may still reach your sheet, so nothing was sent now. Try again in 3 minutes.', { timeout: 20_000 });
+  await expect(entry(page, LOST)).toContainText('It may have been saved:');
+  await expect(main(page)).not.toContainText('Not saved');
+
+  open.land();
+  await button(entry(page, LOST), 'Retry').click();
+  await expect(entry(page, LOST)).toContainText('Your sheet already has this Session.');
+  expect(app.sheet.writes).toBe(1);
+});
+
 test.describe('While the PC cannot be reached', () => {
   const alert = (page: Page) => page.getByRole('alert');
-  const choose = (page: Page, period: string) => page.getByRole('group', { name: 'Period' }).getByRole('button', { name: period }).click();
 
   test('the app opens with the last figures loaded for each Period, says how old they are, and catches up', async ({ page, app }) => {
     await start(page);
@@ -783,9 +831,7 @@ test.describe('While the PC cannot be reached', () => {
     await choose(page, 'This year');
     await expect(figure(page, 'Profit')).toHaveText('$100');
 
-    await app.stop();
-    Object.assign(app.sheet, { madeUp: false }); // as after the switch to the player's own sheet
-    await app.start();
+    await switchTo(app, { madeUp: false });
     await page.goto('about:blank');
     await page.goto('/');
     await expect(figure(page, 'Profit')).toHaveText('$300');
@@ -806,6 +852,40 @@ test.describe('While the PC cannot be reached', () => {
     await page.reload();
     await expect(figure(page, 'Profit')).toHaveText('$300');
     await expect(alert(page)).toContainText('may be out of date');
+  });
+
+  for (const status of [503, 504] as const) {
+    test(`a ${status} counts as the PC being away too`, async ({ page, app }) => {
+      await start(page);
+      await installed(page);
+      app.answer502('/', status);
+      await page.reload();
+      await expect(figure(page, 'Profit')).toHaveText('$300');
+      await expect(alert(page)).toContainText('may be out of date');
+    });
+  }
+
+  test('the files of the version before stay for one more, for a page that is just opening from them', async ({ page, app }) => {
+    await start(page);
+    await installed(page);
+    const scripts = () =>
+      page.evaluate(async () => {
+        const kept = await (await caches.open('poker-logger-app')).keys();
+        return kept.map(({ url }) => new URL(url).pathname).filter((path) => path.startsWith('/main-'));
+      });
+    const [first] = await scripts();
+    const update = (name: string, then: () => Promise<void>) =>
+      withNextBuild((index, dir) => titled(renamedScript(index, dir, name), name), async (build) => {
+        await app.stop();
+        await app.start({ pageDir: build });
+        for (const _ of ['updated', 'opened once more']) {
+          await page.goto('/');
+          await expect(page).toHaveTitle(name);
+          await then();
+        }
+      });
+    await update('AAAA2222', () => expect.poll(async () => (await scripts()).sort()).toEqual(['/main-AAAA2222.js', first].sort()));
+    await update('BBBB3333', () => expect.poll(async () => (await scripts()).sort()).toEqual(['/main-AAAA2222.js', '/main-BBBB3333.js']));
   });
 
   test('the page opens after 5 seconds with no answer, and the figures after 20', async ({ page, app }) => {
@@ -829,18 +909,13 @@ test.describe('While the PC cannot be reached', () => {
   test('a new version whose files do not arrive does not replace the one that works', async ({ page, app }) => {
     await start(page);
     await installed(page);
-    const build = mkdtempSync(join(tmpdir(), 'poker-logger-e2e-'));
-    try {
-      cpSync(BUILT_PAGE_DIR, build, { recursive: true });
-      const index = readFileSync(join(build, 'index.html'), 'utf8');
-      writeFileSync(join(build, 'index.html'), index.replace(/main-\w+\.js/, 'main-ABCD2345.js')); // which isn't there
+    // It names a script that isn't there.
+    await withNextBuild((index) => index.replace(/main-\w+\.js/, 'main-ABCD2345.js'), async (build) => {
       await app.stop();
       await app.start({ pageDir: build });
       await page.reload();
       await expect(figure(page, 'Profit')).toHaveText('$300');
-    } finally {
-      rmSync(build, { recursive: true, force: true });
-    }
+    });
   });
 
   test('when the kept files cannot be looked up, or not replaced, the app opens from the server', async ({ page, context, app }) => {

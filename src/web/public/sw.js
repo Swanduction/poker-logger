@@ -12,7 +12,7 @@ const PAGE = '/';
 const PAGE_LIMIT_MS = 5000;
 /** How long a new page's files may then take, on a bad signal, before the kept one opens instead. */
 const FILES_LIMIT_MS = 15_000;
-/** What Tailscale answers when the app, or the PC, isn't there. */
+/** What Tailscale answers when the app, or the PC, isn't there. The page (api.ts) has the same. */
 const PC_AWAY = [502, 503, 504];
 /** The build names these after their contents, so a kept one is never out of date. */
 const NAMED_BY_CONTENTS = /-[A-Z0-9]{8}\.(js|css)$/;
@@ -68,25 +68,24 @@ const isPage = (response) => response.ok && (response.headers.get('content-type'
 let keeping = Promise.resolve();
 
 /**
- * Keeps a page and the files it names, and drops those of the page before. One at a time.
+ * Keeps a page and the files it names. Those of the page before stay for one more version: it
+ * may be opening right now. Older ones go. One at a time.
  * Rejects when a file can't be fetched, so that the page couldn't start now either.
  */
 function keep(page) {
   const mine = keeping.then(async () => {
     const html = await page.clone().text();
-    const paths = [...html.matchAll(/(?:src|href)="([^"]+)"/g)]
-      .map(([, address]) => new URL(address, location.origin))
-      .filter(({ origin, pathname }) => origin === location.origin && pathname !== PAGE)
-      .map(({ pathname }) => pathname);
-    const wanted = [...new Set(paths)];
+    const wanted = filesIn(html);
     const fetched = await Promise.all(wanted.map(async (path) => [path, await freshFile(path)]));
     try {
       const cache = await caches.open(CACHE);
+      const before = await (await cache.match(PAGE))?.text();
       for (const [path, response] of fetched) if (response !== null) await cache.put(path, response);
       await cache.put(PAGE, page);
+      if (before === undefined || before === html) return;
+      const stay = [PAGE, ...wanted, ...filesIn(before)];
       for (const { url } of await cache.keys()) {
-        const { pathname } = new URL(url);
-        if (pathname !== PAGE && !wanted.includes(pathname)) await cache.delete(url);
+        if (!stay.includes(new URL(url).pathname)) await cache.delete(url);
       }
     } catch (err) {
       console.error(err); // no room, say: the page before stays kept, and this one can start all the same
@@ -94,6 +93,15 @@ function keep(page) {
   });
   keeping = mine.catch(() => {});
   return mine;
+}
+
+/** The app's own files that a page names, by path. */
+function filesIn(html) {
+  const paths = [...html.matchAll(/(?:src|href)="([^"]+)"/g)]
+    .map(([, address]) => new URL(address, location.origin))
+    .filter(({ origin, pathname }) => origin === location.origin && pathname !== PAGE)
+    .map(({ pathname }) => pathname);
+  return [...new Set(paths)];
 }
 
 /** A file from the server, whole, or null when the kept one is sure to be the same. */

@@ -54,7 +54,15 @@ export interface SheetContents {
   unreadableRows: UnreadableRow[];
 }
 
-export interface AddOptions {
+export interface WriteOptions {
+  /**
+   * Once it aborts, nothing more is sent to be written, and a call that hasn't sent its write
+   * rejects with `did-not-happen`. One that has goes on.
+   */
+  signal?: AbortSignal;
+}
+
+export interface AddOptions extends WriteOptions {
   /** Write the row even when a matching one exists. Default: false. */
   addAnyway?: boolean;
 }
@@ -81,6 +89,11 @@ export type EditOutcome<T> =
  * one that never settled would block all the later ones. Google's settle within 16 seconds
  * for all the reading, sign-in included, and 15 more for a write. Only the fake can be held
  * open for longer, by a test.
+ *
+ * A write can still land after its call has settled: the SheetError says so (`mayLand`).
+ * Until that is over, no other add or edit may be asked for: its check would miss what the
+ * first is about to write, or it would be overwritten by it. Reading is fine. The sheet
+ * doesn't guard this itself, and nothing remembers it once the process has ended.
  */
 export interface ResultsSheet {
   /** True when the rows are invented, so the page can say so. */
@@ -90,8 +103,8 @@ export interface ResultsSheet {
   addSession(session: Session, options?: AddOptions): Promise<AddOutcome<Session>>;
   addTransfer(transfer: Transfer, options?: AddOptions): Promise<AddOutcome<Transfer>>;
   /** Writes `to` in row `row`, if that row still holds exactly `expected`. */
-  editSession(row: number, expected: Session, to: Session): Promise<EditOutcome<Session>>;
-  editTransfer(row: number, expected: Transfer, to: Transfer): Promise<EditOutcome<Transfer>>;
+  editSession(row: number, expected: Session, to: Session, options?: WriteOptions): Promise<EditOutcome<Session>>;
+  editTransfer(row: number, expected: Transfer, to: Transfer, options?: WriteOptions): Promise<EditOutcome<Transfer>>;
 }
 
 /**
@@ -100,13 +113,24 @@ export interface ResultsSheet {
  */
 export type SheetFailure = 'did-not-happen' | 'outcome-unknown';
 
+/** A write that nobody has word of, and that the sheet may still apply. */
+export interface MayLand {
+  /** Resolves, and never rejects, once it has landed or can't any more. */
+  over: Promise<void>;
+  /** The latest that will be, in milliseconds as performance.now() gives them: setting the PC's clock doesn't move it. */
+  until: number;
+}
+
 export class SheetError extends Error {
   readonly failure: SheetFailure;
+  /** Set when the outcome isn't only unknown but still open; null when nothing more can happen. */
+  readonly mayLand: MayLand | null;
 
   /** `message` says what went wrong, for the player; it never holds a secret. */
-  constructor(failure: SheetFailure, message: string, options?: ErrorOptions) {
-    super(message, options);
+  constructor(failure: SheetFailure, message: string, mayLand: MayLand | null = null) {
+    super(message);
     this.name = 'SheetError';
     this.failure = failure;
+    this.mayLand = mayLand;
   }
 }

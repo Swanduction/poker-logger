@@ -5,7 +5,6 @@
 // The last load() wins: starting one drops whichever was on its way, so an older answer
 // can never replace a newer one.
 import { computed, Injectable, signal } from '@angular/core';
-import type { Period } from '../stats/index.ts';
 import { api, ApiError, type ResultsAnswer } from './api.ts';
 import { formatMoment } from './format.ts';
 import { forgetFigures, keepFigures, keptFigures } from './kept-figures.ts';
@@ -14,12 +13,13 @@ import { choiceLabel, periodOf, sameChoice, todayOnPhone, type PeriodChoice } fr
 /** An answer with the choice it was loaded for, so its label always matches its figures. */
 export interface Loaded {
   choice: PeriodChoice;
-  /** The dates the choice covered when it was loaded. */
-  period: Period;
   answer: ResultsAnswer;
   /** When, by the phone's clock, in milliseconds. */
   loadedAt: number;
 }
+
+/** How long a load may take before the page says that it is still checking, in milliseconds. */
+const SLOW_MS = 3000;
 
 /** Why the last load failed. */
 interface Trouble {
@@ -41,6 +41,8 @@ export class Results {
   /** Whether something was saved that the answer on screen may not include. */
   readonly #savedSince = signal(false);
   #underWay: AbortController | null = null;
+  /** Tells every other open page that access was refused. */
+  readonly #otherPages = new BroadcastChannel('poker-logger: refused');
 
   readonly chosen = this.#chosen.asReadonly();
   /** The last answer, whichever Period it was for: its lists hold everything. */
@@ -52,6 +54,14 @@ export class Results {
   readonly loading = signal(false);
   /** Whether the sheet's data is made up, or null while nothing has said so. Figures on screen are never of the other kind. */
   readonly madeUp = signal<boolean | null>(null);
+  /** When something last said so: older figures kept on the phone don't change it. */
+  #madeUpSince = 0;
+  /** Whether a load is taking long enough that the figures on screen need a word about it. */
+  readonly slow = signal(false);
+
+  constructor() {
+    this.#otherPages.onmessage = () => this.#refuse();
+  }
 
   /** Chooses a Period and loads it. */
   choose(choice: PeriodChoice): Promise<void> {
@@ -75,7 +85,7 @@ export class Results {
       if (!sameChoice(choice, this.#chosen())) return null; // the chosen one is still loading
       const label = choiceLabel(this.#chosen());
       return kind === 'unreachable'
-        ? `${message} ${label} was never loaded on this phone, so there is nothing to show for it.`
+        ? `${message} ${label} ${choice.kind === 'custom' ? 'is not kept' : 'was never loaded'} on this phone, so there is nothing to show for it.`
         : `${label} could not be loaded. ${message}`;
     }
     const what = this.#savedSince()
@@ -94,11 +104,13 @@ export class Results {
     const choice = this.#chosen();
     const period = periodOf(choice, todayOnPhone());
     this.loading.set(true);
+    this.slow.set(false);
+    const slow = setTimeout(() => this.slow.set(!replaced()), SLOW_MS);
     try {
       const answer = await api.results(period, mine.signal);
       if (replaced()) return;
-      const loaded = { choice, period, answer, loadedAt: Date.now() };
-      this.#isMadeUp(answer.madeUp);
+      const loaded = { choice, answer, loadedAt: Date.now() };
+      this.#isMadeUp(answer.madeUp, loaded.loadedAt);
       this.#last.set(loaded);
       this.#kept.set(null);
       this.#savedSince.set(false); // a save starts a load of its own, so the last one began after it
@@ -114,30 +126,41 @@ export class Results {
         this.refused();
         return;
       }
-      if (err.madeUp !== null) this.#isMadeUp(err.madeUp);
+      if (err.madeUp !== null) this.#isMadeUp(err.madeUp, Date.now());
       if (err.unreachable && this.figures() === null) {
         const { chosen, newest } = await keptFigures(choice);
         if (replaced()) return;
-        // Another page may have loaded them since this one last did, from the other sheet.
-        if (newest !== null && newest.loadedAt >= (this.#last()?.loadedAt ?? 0)) this.#isMadeUp(newest.answer.madeUp);
+        // Another page may have loaded them, from the other sheet, since this one last heard which it is.
+        if (newest !== null && newest.loadedAt >= this.#madeUpSince) this.#isMadeUp(newest.answer.madeUp, newest.loadedAt);
         const ofThisSheet = (l: Loaded | null) => (l?.answer.madeUp === this.madeUp() ? l : null);
         this.#kept.set(ofThisSheet(chosen));
         if (this.#last() === null) this.#last.set(ofThisSheet(newest));
       }
       this.#trouble.set({ kind: err.unreachable ? 'unreachable' : 'failed', message: err.message, choice });
     } finally {
-      if (!replaced()) this.loading.set(false);
+      clearTimeout(slow);
+      if (!replaced()) {
+        this.loading.set(false);
+        this.slow.set(false);
+      }
     }
   }
 
   /**
    * The server refused access, to a load or to a save. Whoever is asking may not be the
-   * player, so no figures stay on screen or on the phone, whatever a later load says.
+   * player, so no figures stay on the screen of any open page or on the phone, whatever a later
+   * load says.
    */
   refused(): void {
+    this.#otherPages.postMessage(null);
+    this.#refuse();
+  }
+
+  #refuse(): void {
     this.#underWay?.abort();
     this.#underWay = null;
     this.loading.set(false);
+    this.slow.set(false);
     this.#last.set(null);
     this.#kept.set(null);
     void forgetFigures();
@@ -154,7 +177,8 @@ export class Results {
   }
 
   /** Notes which kind of data the sheet holds, and takes figures of the other kind off the screen. */
-  #isMadeUp(madeUp: boolean): void {
+  #isMadeUp(madeUp: boolean, since: number): void {
+    this.#madeUpSince = since;
     this.madeUp.set(madeUp);
     for (const figures of [this.#last, this.#kept]) {
       if (figures() !== null && figures()!.answer.madeUp !== madeUp) figures.set(null);

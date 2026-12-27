@@ -3,20 +3,30 @@
 // knows nothing of tabs or columns (google.ts does).
 //
 // Every call here settles within its limits, whatever Google, the network or the disk
-// does: a limit rejects by itself, and doesn't wait for the work it cuts off.
+// does: a limit rejects by itself, and doesn't wait for the work it cuts off. A write isn't
+// cut off: Google may apply it all the same, so its request is left open, to hear when
+// it is over.
 //
 // Its messages are for the player. They never hold the key, the account's address, the
 // sheet's ID or Google's own words, which can quote any of them.
 import { createSign } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { SheetError } from './index.ts';
+import { SheetError, type MayLand } from './index.ts';
 
-/** Milliseconds for one read, sign-in included; it may be tried once more. */
-export const READ_LIMIT = 8_000;
+/** Milliseconds for one request, a read or a sign-in; each may be tried once more. */
+const READ_LIMIT = 8_000;
 /** Milliseconds for all the reading of one operation: every read, sign-in and retry. */
-export const READING_LIMIT = 16_000;
+const READING_LIMIT = 16_000;
 /** Milliseconds for a write, which is never tried again. */
-export const WRITE_LIMIT = 15_000;
+const WRITE_LIMIT = 15_000;
+/**
+ * Milliseconds after which a write with no answer can't land any more. Google gives up on a
+ * request it has processed for 180 seconds (Sheets API, "Usage limits"); the rest is for
+ * its way there. So this isn't certain when a request takes over 20 seconds to reach Google
+ * (the connection stops just after sending) and Google is then as slow as it may be. A
+ * longer wait would be paid at every save with no answer.
+ */
+const LANDS_WITHIN = 200_000;
 
 const TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const SCOPE = 'https://www.googleapis.com/auth/spreadsheets';
@@ -37,12 +47,13 @@ export type Get = (query: URLSearchParams) => Promise<unknown>;
 export interface GoogleApi {
   /**
    * Runs all the reading of one operation within READING_LIMIT. Any failure is
-   * `did-not-happen`. A request the work makes after the limit isn't sent.
+   * `did-not-happen`. A request the work makes after the limit isn't sent. `signal` ends it sooner.
    */
-  reading<T>(work: (get: Get) => Promise<T>): Promise<T>;
+  reading<T>(work: (get: Get) => Promise<T>, signal?: AbortSignal): Promise<T>;
   /**
    * POSTs one batchUpdate, which Google applies whole or not at all. It comes after a
-   * reading(), whose sign-in it uses.
+   * reading(), whose sign-in it uses. Only Google's own yes or refusal (4xx) says that it is
+   * over. After a lost connection, a 5xx or no answer in time it may still land.
    */
   write(body: object, query?: URLSearchParams): Promise<unknown>;
 }
@@ -148,9 +159,9 @@ export function createGoogleApi({ sheetId, keyFile, fetch: send = fetch }: Googl
   }
 
   return {
-    async reading(work) {
+    async reading(work, stop) {
       try {
-        return await within(READING_LIMIT, null, (signal) => work((query) => get(query, signal)));
+        return await within(READING_LIMIT, stop ?? null, (signal) => work((query) => get(query, signal)));
       } catch (err) {
         if (err instanceof TooSlow) throw new SheetError('did-not-happen', 'Google Sheets did not answer in time.');
         throw err;
@@ -163,19 +174,41 @@ export function createGoogleApi({ sheetId, keyFile, fetch: send = fetch }: Googl
         headers: { authorization: `Bearer ${signedIn.token}`, 'content-type': 'application/json' },
         body: JSON.stringify(body),
       };
-      const answer = await within(WRITE_LIMIT, null, (signal) =>
-        request(`${address}:batchUpdate?${query}`, init, signal),
-      ).catch((err: unknown) => {
-        if (err instanceof TooSlow) throw new SheetError('outcome-unknown', 'Google Sheets did not answer in time.');
-        if (err instanceof NoAnswer) throw new SheetError('outcome-unknown', 'The connection to Google Sheets was lost.');
+      const tooLong = new AbortController();
+      const asked = request(`${address}:batchUpdate?${query}`, init, tooLong.signal);
+      const mayLand = landing(asked, () => tooLong.abort());
+      const answer = await within(WRITE_LIMIT, null, () => asked).catch((err: unknown) => {
+        if (err instanceof TooSlow) throw new SheetError('outcome-unknown', 'Google Sheets did not answer in time.', mayLand);
+        if (err instanceof NoAnswer) throw new SheetError('outcome-unknown', 'The connection to Google Sheets was lost.', mayLand);
         throw err;
       });
       if (answer.status === 200) return answer.body;
       if (answer.status === 401) signedIn = null;
-      const refused = answer.status >= 400 && answer.status < 500;
-      throw new SheetError(refused ? 'did-not-happen' : 'outcome-unknown', refusal(answer.status));
+      if (isRefusal(answer)) throw new SheetError('did-not-happen', refusal(answer.status));
+      throw new SheetError('outcome-unknown', refusal(answer.status), mayLand);
     },
   };
+}
+
+const isRefusal = ({ status }: Answer): boolean => status >= 400 && status < 500;
+
+/** When the write just `asked` for is over: at Google's own word, or else after LANDS_WITHIN, when it calls `giveUp`. */
+function landing(asked: Promise<Answer>, giveUp: () => void): MayLand {
+  const over = Promise.withResolvers<void>();
+  const timer = setTimeout(() => {
+    over.resolve();
+    giveUp();
+  }, LANDS_WITHIN);
+  timer.unref(); // the app may stop meanwhile
+  asked.then(
+    (answer) => {
+      if (answer.status !== 200 && !isRefusal(answer)) return;
+      clearTimeout(timer);
+      over.resolve();
+    },
+    () => {}, // a lost connection says nothing of what became of it
+  );
+  return { over: over.promise, until: performance.now() + LANDS_WITHIN };
 }
 
 /** The work passed its limit. */

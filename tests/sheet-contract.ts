@@ -1,6 +1,6 @@
 // What every ResultsSheet does, as one set of tests that each implementation runs:
-// tests/fake-sheet.test.ts against the fake, and the Google test command against the
-// test copy, so the two can't drift apart.
+// tests/fake-sheet.test.ts against the fake, tests/google-sheet.test.ts against the Google
+// sheet on a stand-in, and `pnpm test:google` against the test copy, so they can't drift apart.
 //
 // A sheet here may already hold rows, so every assertion is about the rows a test put or
 // added. Their dates are in 1999, long before any row a sheet would hold.
@@ -149,7 +149,8 @@ export function describeSheetContract(name: string, openDriver: () => Promise<Sh
         const outcome = await sheet.addSession({ date: '1999-01-05', hours: 4, resultCents: 100 });
 
         expect(outcome).toMatchObject({ kind: 'added', added: { row: bad! + 1 } });
-        expect((await sheet.read()).unreadableRows.map((u) => u.row)).toContain(bad);
+        const unreadable = (await sheet.read()).unreadableRows.filter((u) => u.tab === TABS.sessions);
+        expect(unreadable.map((u) => u.row)).toContain(bad);
       });
 
       it('writes nothing, and gives the matching rows, when a Session has the same date, hours and Result', async () => {
@@ -211,6 +212,25 @@ export function describeSheetContract(name: string, openDriver: () => Promise<Sh
         expect(outcome).toMatchObject({ kind: 'added' });
         expect(await transfersIn([first!, first! + 1])).toHaveLength(2);
       });
+    });
+
+    it('sends nothing to be written once the caller has given up', async () => {
+      const [row] = await driver.putRows('sessions', [['1999-01-05', 4.5, 200]]);
+      const [other] = await driver.putRows('transfers', [['1999-01-05', 200]]);
+      const [session, transfer] = [{ date: '1999-01-05', hours: 4.5, resultCents: 20000 }, { date: '1999-01-05', amountCents: 20000 }];
+      const before = await sheet.read();
+      const signal = AbortSignal.abort();
+
+      for (const call of [
+        () => sheet.addSession({ ...session, hours: 5 }, { signal }),
+        () => sheet.addTransfer({ ...transfer, amountCents: 5 }, { signal }),
+        () => sheet.editSession(row!, session, { ...session, hours: 5 }, { signal }),
+        () => sheet.editTransfer(other!, transfer, { ...transfer, amountCents: 5 }, { signal }),
+      ]) {
+        await expect(call()).rejects.toMatchObject({ failure: 'did-not-happen' });
+      }
+
+      expect(await sheet.read()).toEqual(before);
     });
 
     describe('Editing', () => {

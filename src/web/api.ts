@@ -1,6 +1,6 @@
 // The page's client for the HTTP API. Each call throws an ApiError when the server
 // refuses, fails or can't be reached, or gives no whole answer in time.
-import type { AddBody, EditBody, EntryFault, ErrorBody, ErrorKind, ResultsAnswer } from '../server/answers.ts';
+import type { AddBody, EditBody, EntryFault, ErrorBody, ErrorKind, OneSend, ResultsAnswer } from '../server/answers.ts';
 import type { AddOutcome, EditOutcome, Session, Transfer } from '../sheet/index.ts';
 import type { Period } from '../stats/index.ts';
 
@@ -8,10 +8,10 @@ export type { ResultsAnswer } from '../server/answers.ts';
 
 /** How long the figures may take before the PC counts as unreachable, as when it is asleep. */
 const RESULTS_LIMIT_MS = 20_000;
-/** A save takes the server up to 31 s (src/sheet/index.ts), and more behind another save. */
+/** The server answers a save within 32 s, its wait behind another save included (src/server/writes.ts). */
 const SAVE_LIMIT_MS = 35_000;
 
-/** What Tailscale answers for this PC when the app, or the PC, isn't there. */
+/** What Tailscale answers for this PC when the app, or the PC, isn't there. The service worker (public/sw.js) has the same. */
 const PC_AWAY = [502, 503, 504];
 
 /** `message` is for the player. */
@@ -64,11 +64,12 @@ async function request<T>(path: string, limitMs: number, init: RequestInit = {})
   }
 }
 
-async function send<T>(method: 'POST' | 'PUT', path: string, body: unknown): Promise<T> {
+/** Sends an add or edit, each time with a new ID, so that only a repeat the browser makes by itself has an old one. */
+async function send<T>(method: 'POST' | 'PUT', path: string, body: OneSend): Promise<T> {
   // Not tried at all, so that it is certain nothing was saved. Afterwards nobody could tell.
   if (!navigator.onLine) throw new ApiError(null, 'Your phone is offline, so nothing was sent.', {}, { sent: false });
   const headers = { 'content-type': 'application/json' };
-  return request<T>(path, SAVE_LIMIT_MS, { method, headers, body: JSON.stringify(body) });
+  return request<T>(path, SAVE_LIMIT_MS, { method, headers, body: JSON.stringify({ ...body, sendId: crypto.randomUUID() }) });
 }
 
 export const api = {

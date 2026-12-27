@@ -19,7 +19,8 @@ release and the last one that answered before it, and removes the rest; a failed
 removes only its own.
 
 An update killed outright (kill -9, or WSL shut down) can't put anything back, so the next
-one starts by doing that.
+one starts by doing that: it goes back to the last release that answered, unless the one
+that was being started answers by now, which then stays.
 """
 import argparse
 import http.client
@@ -46,6 +47,9 @@ def read_settings(path):
             lines = [line.strip() for line in file]
     except FileNotFoundError:
         raise Failed(f"{path} is missing; run scripts/live/install first.") from None
+    except UnicodeDecodeError:
+        raise Failed(f"{path} holds a character that is not UTF-8 text. Open it, type the "
+                     "line with it again, and save it as UTF-8.") from None
     for line in lines:
         if line.startswith(("#", ";")) or "=" not in line:
             continue
@@ -70,6 +74,9 @@ class Update:
         if not self.login:
             raise Failed(f"set POKER_LOGGER_LOGIN in {live.settings} to your Tailscale login; "
                          "the app won't start without it.")
+        if not self.login.isascii():
+            raise Failed(f"POKER_LOGGER_LOGIN in {live.settings} holds a character that no "
+                         "login has, such as a curly quote. Type it again.")
         if not is_port(self.port):
             raise Failed(f"set POKER_LOGGER_PORT in {live.settings} to a port (1 to 65535).")
         if os.environ.get("POKER_LOGGER_LIVE_PORT", self.port) != self.port:
@@ -84,9 +91,7 @@ class Update:
         previous = self.recover()
         try:
             self.clear_git_leftovers()
-            run_step("fetch", ["git", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "fetch",
-                               "--quiet", "--prune", "--tags", "--force", "origin"],
-                     self.limits["fetch"], self.live.repo)
+            self.fetch()
             commit = self.resolve(ref)
             release = self.new_release_path(commit)
         except (Failed, Interrupted):
@@ -106,6 +111,18 @@ class Update:
         self.remove_releases(keep=(release, previous))
         say(f"\nThe live app runs {commit}\non http://127.0.0.1:{self.port}, from {release}")
 
+    def fetch(self):
+        try:
+            run_step("fetch", ["git", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "fetch",
+                               "--quiet", "--prune", "--tags", "--force", "origin"],
+                     self.limits["fetch"], self.live.repo)
+        except Failed:
+            say("If the fetch fails every time though GitHub can be reached, the clone may be "
+                "damaged. Make a new one; the running app doesn't use it:\n"
+                f"  rm -rf {self.live.repo}\n"
+                f"  {os.path.join(os.path.dirname(os.path.abspath(__file__)), 'install')}")
+            raise
+
     def recover(self):
         """Finishes what a killed update left undone, and gives the release that is then
         current: the last that answered, or None when none ever did."""
@@ -116,6 +133,8 @@ class Update:
         served = self.served_folder()
         if current == answered and served in (None, answered):
             return answered
+        if answered is None and served is None and current is not None:
+            return current  # stopped, and nothing better is known: it must stay startable
         say("An earlier update was cut short.")
         self.go_back_to(answered, restart=served != answered)
         return answered
@@ -129,10 +148,10 @@ class Update:
         except Interrupted:
             return False  # go back first; the next step stops
 
-    def served_folder(self):
+    def served_folder(self, pid=None):
         """The folder the service's process runs in, or None when it has none."""
         try:
-            return os.readlink(f"/proc/{self.service_pid()}/cwd")
+            return os.readlink(f"/proc/{pid or self.service_pid()}/cwd")
         except OSError:
             return None
 
@@ -141,7 +160,9 @@ class Update:
 
     def clear_git_leftovers(self):
         """Removes the lock files a killed git left in the clone, which would stop every
-        git after it. Nobody else uses the clone: this process holds the live copy's lock."""
+        git after it. No git of an earlier update still runs: its keeper (run_step) holds
+        the live copy's lock until it has ended it. Only when that was killed as well, its
+        git left alone, could one go on; then this fetch may fail, and the next one works."""
         folder = os.path.join(self.live.repo, ".git")
         for parent, _, files in os.walk(folder):
             for name in files:
@@ -237,7 +258,7 @@ class Update:
         player in. Another program on the port would otherwise pass for it."""
         pid = self.service_pid()
         try:
-            if os.readlink(f"/proc/{pid}/cwd") != release or not listens(pid, int(self.port)):
+            if self.served_folder(pid) != release or not listens(pid, int(self.port)):
                 return False
         except OSError:
             return False  # it has ended, or there is none

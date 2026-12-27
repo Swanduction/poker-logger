@@ -1,7 +1,7 @@
 // Figures that may be out of date always say so, and none stay after a refusal: every way
 // they can come to be on screen, against everything that can happen next.
 import type { Page } from '@playwright/test';
-import { open } from './reading.ts';
+import { button, choose, field, isWrite, open, switchTo } from './reading.ts';
 import { expect, test, type App } from './serve.ts';
 
 test.use({
@@ -13,9 +13,7 @@ test.use({
   serviceWorkers: 'block',
 });
 
-const isLoad = ({ method, url }: Request) => method === 'GET' && new URL(url).pathname.startsWith('/api');
-const choose = (page: Page, period: string) =>
-  page.getByRole('group', { name: 'Period' }).getByRole('button', { name: period }).click();
+const isLoad = ({ method, url }: Request) => !isWrite({ method }) && new URL(url).pathname.startsWith('/api');
 
 /** Does `what`, and waits until the load that it starts has ended. */
 async function andLoad(page: Page, what: () => Promise<unknown>): Promise<void> {
@@ -29,8 +27,8 @@ const reload = (page: Page) => andLoad(page, () => page.getByRole('button', { na
 async function add(page: Page): Promise<void> {
   await page.getByRole('link', { name: 'Add Transfer' }).click();
   await page.getByRole('radio', { name: 'Money in' }).check();
-  await page.getByRole('textbox', { name: 'Amount' }).fill('50');
-  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  await field(page, 'Amount').fill('50');
+  await button(page, 'Save').click();
 }
 
 /** How the figures came to be on screen, or not. All time is chosen. */
@@ -169,4 +167,76 @@ test('A Period that is still loading is not said to have failed because the one 
   await expect.poll(() => held.length).toBe(1);
   await expect(page.getByText('Loading…')).toBeVisible();
   await expect(page.locator('.load-error')).toHaveCount(0);
+});
+
+test('A load that takes a while says how old the figures on screen are, until it ends', async ({ page, app }) => {
+  await page.clock.install({ time: new Date('2026-12-26T19:00:00Z') });
+  await andLoad(page, () => page.goto('/'));
+  const held = app.holdAnswers(isLoad);
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await expect.poll(() => held.length).toBe(1);
+  const note = page.getByText('Checking your sheet for changes. What is shown was loaded on Dec 26, 2026, 12:00 PM.');
+  await page.clock.runFor(2_000);
+  await expect(note).toHaveCount(0); // no word flashes up on a quick load
+  await page.clock.runFor(1_500);
+  await expect(note).toBeVisible();
+  await open(page, 'Sessions');
+  await expect(note).toBeVisible();
+  held[0]!.release();
+  await expect(note).toHaveCount(0);
+  expect(await shown(page)).toBe('current');
+});
+
+test('A refusal in one page takes the figures off every other that is open', async ({ page, app }) => {
+  await andLoad(page, () => page.goto('/'));
+  const other = await page.context().newPage();
+  await andLoad(other, () => other.goto('/'));
+  expect(await shown(other)).toBe('current');
+  app.refuseAccess();
+  await reload(page);
+  await expect.poll(() => shown(other)).toBe('none');
+  await expect(other.getByRole('alert')).toContainText('Access was refused');
+});
+
+test('Once a failed load has said whose the figures are, older ones of the other kind stay away', async ({ page, app }) => {
+  await page.clock.setFixedTime(new Date('2026-12-26T19:00:00Z'));
+  await andLoad(page, () => page.goto('/'));
+  await switchTo(app, { madeUp: false });
+  await page.clock.setFixedTime(new Date('2026-12-26T19:01:00Z'));
+  app.sheet.failNext('did-not-happen', 'read');
+  await reload(page);
+  await expect(page.getByText('Made-up data')).toBeHidden();
+  app.answer502('/api');
+  await reload(page);
+  await expect(page.locator('.load-error')).toContainText('All time was never loaded on this phone');
+  expect(await shown(page)).toBe('none');
+  await expect(page.getByText('Made-up data')).toBeHidden();
+});
+
+test('A fault in the page’s own code while loading is told, with a way to try again', async ({ page }) => {
+  await page.route('**/api/results', (route) => route.fulfill({ json: null })); // which the server never answers
+  await page.goto('/');
+  await expect(page.getByRole('alert')).toContainText('All time could not be loaded. Something went wrong in the app.');
+  await page.unrouteAll();
+  await andLoad(page, () => button(page, 'Try again').click());
+  await expect.poll(() => shown(page)).toBe('current');
+});
+
+test('A custom Period no longer kept on the phone is not said to have never been loaded', async ({ page, app }) => {
+  await andLoad(page, () => page.goto('/'));
+  const custom = async (to: string) => {
+    await choose(page, 'Custom');
+    await page.getByLabel('From', { exact: true }).fill('2025-01-01');
+    await page.getByLabel('To', { exact: true }).fill(to);
+    await andLoad(page, () => button(page, 'Apply').click());
+  };
+  for (const day of [1, 2, 3, 4, 5, 6, 7, 8, 9]) {
+    await page.clock.setFixedTime(new Date(`2026-12-26T19:0${day}:00Z`));
+    await custom(`2025-06-0${day}`);
+  }
+  app.answer502('/api');
+  await custom('2025-06-01');
+  await expect(page.locator('.load-error')).toContainText('Jan 1, 2025 – Jun 1, 2025 is not kept on this phone');
+  await custom('2025-06-02');
+  await expect.poll(() => shown(page)).toBe('old');
 });

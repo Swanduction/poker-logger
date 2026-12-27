@@ -7,10 +7,10 @@ import { createServer, type AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect, onTestFinished, vi } from 'vitest';
+import { LOGIN } from './harness.ts';
 import { tempDir } from './temp-dir.ts';
 
 const REPO = fileURLToPath(new URL('..', import.meta.url));
-export const LOGIN = 'player@example.com';
 
 /** A step's script that fails. */
 export const FAILS = 'exit 3';
@@ -49,6 +49,8 @@ export interface RunningCommand {
   done: Promise<Run>;
   /** Signals the script alone, as a service manager or a closing terminal would. */
   signal(signal: NodeJS.Signals): void;
+  /** Closes the reading end of its output, as `| head -1` does. */
+  stopReading(): void;
   /** Kills the script and everything below it but the service at once, with SIGKILL. */
   killHard(): void;
 }
@@ -106,7 +108,7 @@ export async function liveCopy() {
     };
     // 'exit', not 'close': a process it left running would hold its output open.
     const done = new Promise<Run>((resolve) => child.on('exit', (code) => setImmediate(() => resolve({ code, output }))));
-    return { done, signal: (signal) => void child.kill(signal), killHard };
+    return { done, signal: (signal) => void child.kill(signal), stopReading: () => void child.stdout.destroy(), killHard };
   };
 
   const servicePid = () => (existsSync(join(state, 'pid')) ? Number(readFileSync(join(state, 'pid'), 'utf8')) : 0);

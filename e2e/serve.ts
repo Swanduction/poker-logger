@@ -4,7 +4,7 @@
 //
 // The server lets the browser in by the development login, because the header Playwright
 // can add doesn't reach the request that registers a service worker. Trouble (a refusal,
-// a 502, no answer, a stopped server) is made by the server too, not by Playwright's
+// a 502, no answer or a late one, a stopped server) is made by the server too, not by Playwright's
 // request routing, which a service worker bypasses.
 import { test as base } from '@playwright/test';
 import type { HonoRequest, MiddlewareHandler } from 'hono';
@@ -27,8 +27,8 @@ export interface App {
   requests: { method: string; path: string }[];
   /** Refuses access from now on, as to someone else's account. */
   refuseAccess(): void;
-  /** Answers these requests (default: all) with 502 from now on, as Tailscale does when the app is down. */
-  answer502(which?: Which): void;
+  /** Answers these requests (default: all) with 502, or another of Tailscale's, from now on, as it does when the app is down. */
+  answer502(which?: Which, status?: 502 | 503 | 504): void;
   /** Leaves these requests (default: all) unanswered from now on, as when the PC is asleep. */
   leaveUnanswered(which?: Which): void;
   /**
@@ -83,8 +83,8 @@ export const test = base.extend<{ app: App; seed: FakeSeed }>({
       refuseAccess: () => {
         trouble = async (c) => refuseAccess(c);
       },
-      answer502: (which = '/') =>
-        troubleFor(which, async () => new Response('Bad Gateway', { status: 502 })),
+      answer502: (which = '/', status = 502) =>
+        troubleFor(which, async () => new Response('Not from the app', { status })),
       leaveUnanswered: (which = '/') => troubleFor(which, () => new Promise(() => {})),
       holdAnswers: (which = '/') => {
         const held: { release(): void }[] = [];

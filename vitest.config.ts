@@ -1,7 +1,6 @@
 import { defineConfig } from 'vitest/config';
 
-// The fast tests: the API, the process and the fake sheet. The browser tests are in
-// e2e/ (playwright.config.ts).
+// The fast tests. The browser tests are in e2e/ (playwright.config.ts).
 //
 // Capped at 4 workers: the machine is a WSL2 VM shared by several agents, with
 // earlyoom killing the largest process when memory runs low. The cap lives here, not

@@ -2,11 +2,8 @@
 // save, and what it says when one doesn't go through.
 import type { Locator, Page } from '@playwright/test';
 import { sidewaysOverflow } from './layout.ts';
-import { cells, figure, open } from './reading.ts';
+import { button, cells, field, figure, fillLost, isWrite, LATE_EVENING, LOST, open, saved } from './reading.ts';
 import { expect, test, type App } from './serve.ts';
-
-/** Late in the evening of 26 December 2026 in Denver, when it is already the 27th in UTC. */
-const LATE_EVENING = new Date('2026-12-27T05:30:00Z');
 
 test.use({
   seed: {
@@ -21,8 +18,6 @@ test.beforeEach(async ({ page }) => {
   await expect(figure(page, 'Profit')).toHaveText('$300');
 });
 
-const button = (within: Page | Locator, name: string): Locator => within.getByRole('button', { name, exact: true });
-const field = (page: Page, name: string): Locator => page.getByRole('textbox', { name });
 const date = (page: Page): Locator => page.getByLabel('Date', { exact: true });
 const alert = (page: Page): Locator => page.getByRole('alert');
 /** The page's word, outside any form, that an entry may be in the sheet. */
@@ -30,21 +25,11 @@ const doubt = (page: Page, entry: string): Locator => alert(page).filter({ hasTe
 /** One Unsaved Entry of those kept on the phone, by its words. */
 const kept = (page: Page, entry: string): Locator =>
   page.getByRole('region', { name: 'Kept on this phone' }).getByRole('alert').filter({ hasText: entry });
-const LOST = 'Dec 26, 2026, 4.5 hours, −$150';
-const saved = (page: Page): Locator => page.getByRole('status').filter({ hasText: 'Saved:' });
 const sessions = (page: Page): Locator => page.getByRole('table', { name: 'Sessions' });
 const transfers = (page: Page): Locator => page.getByRole('table', { name: 'Transfers' });
-const writes = (app: App) => app.requests.filter(({ method }) => method !== 'GET').map(({ method, path }) => `${method} ${path}`);
+const writes = (app: App) => app.requests.filter(isWrite).map(({ method, path }) => `${method} ${path}`);
 
 const add = (page: Page, what: 'Session' | 'Transfer') => page.getByRole('link', { name: `Add ${what}` }).click();
-
-/** Fills in a lost Session: 4.5 hours, −$150, on the date the form starts with. */
-async function typeLostSession(page: Page): Promise<void> {
-  await add(page, 'Session');
-  await field(page, 'Hours').fill('4.5');
-  await page.getByRole('radio', { name: 'Lost' }).check();
-  await field(page, 'Result').fill('150');
-}
 
 test('A lost Session is added without a minus key, and every view includes it', async ({ page, app }) => {
   await add(page, 'Session');
@@ -134,7 +119,7 @@ test('The page refuses what cannot be saved, naming each field, and sends nothin
 });
 
 test('A date that does not exist cannot be saved', async ({ page, app }) => {
-  await typeLostSession(page);
+  await fillLost(page);
   await date(page).focus();
   await page.keyboard.press('ArrowLeft');
   await page.keyboard.press('ArrowLeft');
@@ -158,7 +143,7 @@ test('A load that began before the save and answers after it does not hide the e
   await button(page, 'Refresh').click();
   await held.reached;
 
-  await typeLostSession(page);
+  await fillLost(page);
   await button(page, 'Save').click();
   await expect(figure(page, 'Profit')).toHaveText('$150');
 
@@ -168,7 +153,7 @@ test('A load that began before the save and answers after it does not hide the e
 });
 
 test('While a save is on the way its form is locked, and a double tap sends it once', async ({ page, app }) => {
-  await typeLostSession(page);
+  await fillLost(page);
   const held = app.sheet.holdNext('write');
   await button(page, 'Save').dblclick();
   await held.reached;
@@ -183,7 +168,7 @@ test('While a save is on the way its form is locked, and a double tap sends it o
 });
 
 test('Two taps within one frame send one request', async ({ page, app }) => {
-  await typeLostSession(page);
+  await fillLost(page);
   await button(page, 'Save').evaluate((save: HTMLButtonElement) => {
     save.click();
     save.click();
@@ -194,7 +179,7 @@ test('Two taps within one frame send one request', async ({ page, app }) => {
 
 test.describe('Leaving the form while its save is on the way', () => {
   test('does not cancel it, and the page says when it is saved', async ({ page, app }) => {
-    await typeLostSession(page);
+    await fillLost(page);
     const held = app.sheet.holdNext('write');
     await button(page, 'Save').click();
     await held.reached;
@@ -209,7 +194,7 @@ test.describe('Leaving the form while its save is on the way', () => {
   });
 
   test('still says when an add was not saved, and leads back to what was typed', async ({ page, app }) => {
-    await typeLostSession(page);
+    await fillLost(page);
     app.sheet.failNext('did-not-happen', 'write');
     const held = app.sheet.holdNext('write');
     await button(page, 'Save').click();
@@ -246,7 +231,7 @@ test.describe('Leaving the form while its save is on the way', () => {
 });
 
 test('Back leaves a form, and a new one starts empty', async ({ page }) => {
-  await typeLostSession(page);
+  await fillLost(page);
   await page.goBack();
   await expect(figure(page, 'Profit')).toHaveText('$300');
   await add(page, 'Session');
@@ -255,7 +240,7 @@ test('Back leaves a form, and a new one starts empty', async ({ page }) => {
 
 test('A Session the sheet already holds is asked about, and saved only when the player says so', async ({ page, app }) => {
   app.sheet.putRows('sessions', [['2026-12-26', 4.5, -150]]);
-  await typeLostSession(page);
+  await fillLost(page);
   await button(page, 'Save').click();
   await expect(alert(page)).toContainText('Your sheet already has this Session');
   await expect(alert(page).getByRole('listitem')).toHaveText(['Dec 26, 2026, 4.5 hours, −$150']);
@@ -263,7 +248,7 @@ test('A Session the sheet already holds is asked about, and saved only when the 
   await expect(figure(page, 'Profit')).toHaveText('$150');
   expect(app.sheet.writes).toBe(0);
 
-  await typeLostSession(page);
+  await fillLost(page);
   await button(page, 'Save').click();
   await button(page, 'Save anyway').click();
   await expect(figure(page, 'Profit')).toHaveText('$0');
@@ -272,7 +257,7 @@ test('A Session the sheet already holds is asked about, and saved only when the 
 
 test('After the player changes an entry they were asked about, saving checks it again', async ({ page, app }) => {
   app.sheet.putRows('sessions', [['2026-12-26', 4.5, -150], ['2026-12-26', 5, -150]]);
-  await typeLostSession(page);
+  await fillLost(page);
   await button(page, 'Save').click();
   await expect(button(page, 'Save anyway')).toBeVisible();
   await field(page, 'Hours').fill('5');
@@ -346,8 +331,27 @@ test('An edit to a row that changed in the sheet writes nothing, shows both, and
   expect(app.sheet.rows('sessions')[1]).toEqual(['2026-03-12', 7, 125]);
 });
 
+test('When the list cannot be loaded afresh after a row had changed, the form says so', async ({ page, app }) => {
+  await open(page, 'Sessions');
+  await page.getByRole('link', { name: 'Mar 10, 2026' }).click();
+  await field(page, 'Hours').fill('6');
+  app.sheet.changeRow('sessions', 3, ['2026-03-12', 5, 125]);
+  const held = app.sheet.holdNext('read');
+  app.sheet.failNext('did-not-happen', 'read');
+  await button(page, 'Save').click();
+  await held.reached;
+  const form = page.getByRole('form');
+  await expect(form).toContainText('The list is being loaded afresh.');
+  held.release();
+  await expect(form).toContainText('The list could not be loaded afresh, so tap Try again there first.');
+
+  await button(page, 'Back to the list').click();
+  await button(page, 'Try again').click();
+  await expect(page.getByRole('link', { name: 'Mar 12, 2026' })).toBeVisible();
+});
+
 test('A failed add closes the form, says nothing was saved, and keeps everything typed', async ({ page, app }) => {
-  await typeLostSession(page);
+  await fillLost(page);
   app.sheet.failNext('did-not-happen', 'write');
   await button(page, 'Save').click();
 
@@ -364,7 +368,7 @@ test('A failed add closes the form, says nothing was saved, and keeps everything
 });
 
 test('An add with an unknown outcome is kept, and trying again finds the row that landed', async ({ page, app }) => {
-  await typeLostSession(page);
+  await fillLost(page);
   app.sheet.failNext('unknown-and-written');
   await button(page, 'Save').click();
   await expect(kept(page, LOST)).toContainText('It may have been saved:');
@@ -392,14 +396,14 @@ test('A failed edit leaves the form open, and trying again saves it', async ({ p
 });
 
 test('With no answer from the PC a save may have landed', async ({ page, app }) => {
-  await typeLostSession(page);
+  await fillLost(page);
   app.answer502('/api');
   await button(page, 'Save').click();
   await expect(kept(page, LOST)).toContainText('It may have been saved:');
 });
 
 test('A first try that is refused access was not saved', async ({ page, app }) => {
-  await typeLostSession(page);
+  await fillLost(page);
   app.refuseAccess();
   await button(page, 'Save').click();
   await expect(kept(page, LOST)).toContainText('Not saved:');
@@ -408,7 +412,7 @@ test('A first try that is refused access was not saved', async ({ page, app }) =
 test.describe('Once a save may have landed, the page keeps saying so until the sheet has been checked', () => {
   test('of an add, whatever later tries answer', async ({ page, app }) => {
     const entry = kept(page, LOST);
-    await typeLostSession(page);
+    await fillLost(page);
     app.sheet.failNext('unknown-and-written');
     await button(page, 'Save').click();
     await expect(entry).toContainText('It may have been saved:');
@@ -461,7 +465,7 @@ test.describe('Once a save may have landed, the page keeps saying so until the s
   });
 
   test('of an add left while a later try fails', async ({ page, app }) => {
-    await typeLostSession(page);
+    await fillLost(page);
     app.sheet.failNext('unknown-and-written');
     await button(page, 'Save').click();
     await expect(alert(page)).toContainText('It may have been saved:');
@@ -482,7 +486,7 @@ test.describe('Once a save may have landed, the page keeps saying so until the s
   });
 
   test('of the values first sent, when others are saved after it', async ({ page, app }) => {
-    await typeLostSession(page);
+    await fillLost(page);
     app.sheet.failNext('unknown-and-written');
     await button(page, 'Save').click();
     await expect(alert(page)).toContainText('It may have been saved:');
@@ -556,7 +560,7 @@ test.describe('Once a save may have landed, the page keeps saying so until the s
   });
 
   test('in a notice, which stays until it is dismissed', async ({ page, app }) => {
-    await typeLostSession(page);
+    await fillLost(page);
     app.sheet.failNext('unknown-and-written');
     await button(page, 'Save').click();
     await expect(alert(page)).toContainText('It may have been saved:');
@@ -578,7 +582,7 @@ test.describe('Once a save may have landed, the page keeps saying so until the s
 
   test('after its form is cancelled, or left before the answer', async ({ page, app }) => {
     const inDoubt = doubt(page, 'Dec 26, 2026, 4.5 hours, −$150');
-    await typeLostSession(page);
+    await fillLost(page);
     app.sheet.failNext('unknown-and-not-written');
     await button(page, 'Save').click();
     await expect(inDoubt).toBeVisible();
@@ -589,7 +593,7 @@ test.describe('Once a save may have landed, the page keeps saying so until the s
     await button(page, 'Yes, discard it').click();
     await expect(inDoubt).toBeHidden();
 
-    await typeLostSession(page);
+    await fillLost(page);
     app.sheet.failNext('unknown-and-not-written');
     const held = app.sheet.holdNext('write');
     await button(page, 'Save').click();
@@ -601,7 +605,7 @@ test.describe('Once a save may have landed, the page keeps saying so until the s
 
   test('and a match then says how many rows there are, so that one more is noticed', async ({ page, app }) => {
     app.sheet.putRows('sessions', [['2026-12-26', 4.5, -150]]);
-    await typeLostSession(page);
+    await fillLost(page);
     await button(page, 'Save').click();
     await expect(alert(page)).toContainText('already has this Session, so');
     app.sheet.failNext('unknown-and-written');
@@ -644,7 +648,7 @@ test('After a reload at any address, what is on screen works', async ({ page }) 
 });
 
 test('When the save works but the figures cannot be loaded, the page says both', async ({ page, app }) => {
-  await typeLostSession(page);
+  await fillLost(page);
   app.sheet.failNext('did-not-happen', 'read');
   await button(page, 'Save').click();
 

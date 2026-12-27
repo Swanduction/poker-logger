@@ -40,6 +40,12 @@ A **Session** or a **Transfer**, where it doesn't matter which: what the player 
 **Unsaved Entry**:
 An added **Session** or **Transfer** kept on the phone because the sheet isn't known to hold it. It is in no figure or list, and is sent again only when the player says so. A correction of a row is never one.
 
+**Try**:
+One attempt to save an **Entry**, from the moment it is sent until it is known to be in the sheet or the player has seen to it. An added one's is the **Unsaved Entry**; a correction's is only word of it.
+
+**In doubt**:
+Of a **Try**: it may be in the sheet though no answer says so. The player reads "It may have been saved". It ends when the sheet has been searched for its values, or holds them.
+
 **Matching Row**:
 A row that already holds exactly the values about to be added: the same date, hours and **Result** for a **Session**, or the same date and amount for a **Transfer**.
 

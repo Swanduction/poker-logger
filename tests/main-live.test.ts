@@ -1,8 +1,8 @@
 // src/server/main.ts with --live, as the live service runs it (scripts/live/install).
 import { describe, expect, it } from 'vitest';
+import { LOGIN } from './harness.ts';
 import { runMain } from './main-process.ts';
 
-const LOGIN = 'player@example.com';
 const settings = { POKER_LOGGER_PORT: '0', POKER_LOGGER_LOGIN: LOGIN };
 
 describe('The live app', () => {

@@ -1,32 +1,12 @@
 // One open form: what the player has typed for an entry, and what became of saving it.
-// Whether an entry that wasn't saved may be in the sheet all the same is for Tries to say.
+// Whether an entry that wasn't saved may be in the sheet all the same is for Tries to say. The
+// one word of it kept here is `inDoubt` of a failed save: what its answer said, for when
+// another page has dismissed the try since.
 import { computed, signal } from '@angular/core';
-import {
-  centsFault,
-  checkSession,
-  checkTransfer,
-  type Checked,
-  type EntryFault,
-  type EntryField,
-} from '../entries/index.ts';
-import type { CalendarDate, InRow, Session, Transfer } from '../sheet/index.ts';
-import { rowRules } from '../sheet/rows.ts';
+import { centsFault, type Checked, type EntryFault, type EntryField } from '../entries/index.ts';
+import type { CalendarDate } from '../sheet/index.ts';
+import { entryOf, KINDS, type Entry, type EntryKind, type RowEntry } from './entry-kinds.ts';
 import { readMoney, readNumber, typeMoney } from './typed-numbers.ts';
-
-/** A Session or a Transfer, with which of the two it is. */
-export type Entry = { kind: 'session'; value: Session } | { kind: 'transfer'; value: Transfer };
-export type EntryKind = Entry['kind'];
-
-/** Whether two entries hold the same values. */
-export function sameEntry(a: Entry, b: Entry): boolean {
-  if (a.kind === 'session') return b.kind === 'session' && rowRules.sessions.same(a.value, b.value);
-  return b.kind === 'transfer' && rowRules.transfers.same(a.value, b.value);
-}
-
-/** An entry in the sheet: the row it is in, and what it held when loaded. */
-export type RowEntry =
-  | { kind: 'session'; value: InRow<Session> }
-  | { kind: 'transfer'; value: InRow<Transfer> };
 
 /** The fields a form can show as wrong: the entry's own, and the two a Result is worked out from. */
 export type FormField = EntryField | 'buy-in' | 'cash-out';
@@ -74,16 +54,22 @@ export function isTyped(value: unknown): value is Typed {
 }
 
 /** What a form starts from: nothing but the date, a row of the sheet, or an Unsaved Entry. */
-export type DraftStart = { today: CalendarDate } | { editing: RowEntry; madeUp: boolean } | { unsaved: { id: string; entry: Entry; typed: Typed; madeUp: boolean } };
+export type DraftStart =
+  | { today: CalendarDate }
+  | { editing: RowEntry; madeUp: boolean }
+  | { unsaved: { id: string; entry: Entry; typed: Typed; madeUp: boolean | null } };
 
 export class Draft {
   /** What Tries knows this form's saves by. */
   readonly id: string;
   /** The Unsaved Entry's values, as this form last had them. Null while there is none. */
   seen: Entry | null = null;
+  /** Whether it was opened from an Unsaved Entry. */
+  readonly ofUnsaved: boolean;
   /**
    * Whether it is for made-up data: what the app showed when the form was opened, or first
-   * showed after that. It never changes again, though the app may switch sheets meanwhile.
+   * showed after that, or, saved before either, what this phone last showed. Null while none of
+   * them says. Once set it never changes, though the app may switch sheets meanwhile.
    */
   madeUp: boolean | null = null;
   /** The address that opens this form: `#add-session`, `#edit-transfer-3`, `#unsaved-<id>`. */
@@ -117,6 +103,7 @@ export class Draft {
     this.address = address;
     this.kind = kind;
     this.id = 'unsaved' in start ? start.unsaved.id : crypto.randomUUID();
+    this.ofUnsaved = 'unsaved' in start;
     this.editing = 'editing' in start ? start.editing : null;
     if ('editing' in start) this.madeUp = start.madeUp;
     if ('today' in start) {
@@ -133,10 +120,10 @@ export class Draft {
       this.buyIn.set(typed.buyIn);
       this.cashOut.set(typed.cashOut);
     } else {
-      const { kind: editingKind, value } = start.editing;
-      const cents = editingKind === 'session' ? value.resultCents : value.amountCents;
+      const { value } = start.editing;
+      const cents = KINDS[kind].cents(value);
       this.date.set(value.date);
-      if (editingKind === 'session') this.hours.set(String(value.hours));
+      if ('hours' in value) this.hours.set(String(value.hours));
       this.amount.set(typeMoney(cents));
       this.sign.set(cents === 0 ? null : cents > 0 ? 1 : -1);
     }
@@ -156,17 +143,12 @@ export class Draft {
 
   /** What is typed, as an entry, or every field that is wrong. `today` is the phone's date. */
   read(today: CalendarDate): { ok: true; entry: Entry } | { ok: false; faults: FormFault[] } {
-    const date = this.date();
-    if (this.kind === 'transfer') {
-      const { cents, faults } = this.#signedAmount('amount', 'Choose money in or money out for the amount.');
-      const result = checkTransfer({ date, amountCents: cents }, today);
-      return this.#withFaults(result, faults, (value) => ({ kind: 'transfer', value }));
-    }
+    const { given, check } = KINDS[this.kind];
     const { cents, faults } = this.fromCash()
       ? { cents: this.workedOut() ?? 0, faults: this.#cashFaults() }
-      : this.#signedAmount('Result', 'Choose won or lost for the Result.');
-    const result = checkSession({ date, hours: readNumber(this.hours()), resultCents: cents }, today);
-    return this.#withFaults(result, faults, (value) => ({ kind: 'session', value }));
+      : this.#signedAmount();
+    const result = check(given({ date: this.date(), hours: readNumber(this.hours()), cents }), today);
+    return this.#withFaults(result, faults, (value) => entryOf(this.kind, value));
   }
 
   #withFaults<T>(result: Checked<T>, faults: FormFault[], entry: (value: T) => Entry): ReturnType<Draft['read']> {
@@ -177,7 +159,8 @@ export class Draft {
   }
 
   /** The amount with its sign, which the player chooses rather than types. $0 needs none. */
-  #signedAmount(field: 'Result' | 'amount', noSign: string): { cents: number | null; faults: FormFault[] } {
+  #signedAmount(): { cents: number | null; faults: FormFault[] } {
+    const { field, noSign } = KINDS[this.kind].amount;
     const cents = readMoney(this.amount());
     if (cents !== null && cents < 0) {
       return { cents, faults: [{ field, message: `Enter the ${field} without a minus sign.` }] };

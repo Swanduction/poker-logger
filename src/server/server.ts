@@ -2,7 +2,7 @@
 // from dist/web. It listens on 127.0.0.1 only, which the login check depends on
 // (access.ts).
 import type { AddressInfo } from 'node:net';
-import type { Server } from 'node:http';
+import { createServer, type RequestListener, type Server, type ServerOptions as HttpOptions } from 'node:http';
 import { join } from 'node:path';
 import { serve } from '@hono/node-server';
 import { serveStatic } from '@hono/node-server/serve-static';
@@ -28,7 +28,7 @@ export interface ServerOptions {
   pageDir?: string;
   /** How long close() lets requests under way finish before it drops them. Default: 5 seconds. */
   closeGraceMs?: number;
-  /** Tests only: sees each request before the access checks, and may answer it itself. */
+  /** Tests only: sees each request the login lets through, before anything else does, and may answer it itself. */
   intercept?: MiddlewareHandler;
 }
 
@@ -44,7 +44,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
   const { sheet, access, port = 0, now = () => new Date(), closeGraceMs = 5000 } = options;
   const app = new Hono();
   if (options.intercept) app.use(options.intercept);
-  app.use(requireLogin(access), requireOwnOrigin);
+  app.use(requireOwnOrigin);
   app.route('/api', createApi({ sheet, now }));
   app.use(async (c, next) => {
     await next();
@@ -56,16 +56,17 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     c.text('Not found. If the page itself is missing, build it: `pnpm build`.', 404),
   );
 
-  const { server, port: actualPort } = await listen(app, port);
+  const { server, port: actualPort } = await listen(app, access, port);
   return {
     url: `http://${HOST}:${actualPort}`,
     close: () => closeServer(server, closeGraceMs),
   };
 }
 
-function listen(app: Hono, port: number): Promise<{ server: Server; port: number }> {
+function listen(app: Hono, access: Access, port: number): Promise<{ server: Server; port: number }> {
   return new Promise((resolve, reject) => {
-    const server = serve({ fetch: app.fetch, hostname: HOST, port }, (info: AddressInfo) => {
+    const behindLogin = (options: HttpOptions, listener: RequestListener) => createServer(options, requireLogin(access, listener));
+    const server = serve({ fetch: app.fetch, createServer: behindLogin as typeof createServer, hostname: HOST, port }, (info: AddressInfo) => {
       server.off('error', reject);
       resolve({ server, port: info.port });
     }) as Server; // plain HTTP: no other kind is asked for

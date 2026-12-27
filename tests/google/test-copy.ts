@@ -16,7 +16,8 @@ import { join } from 'node:path';
 import { createGoogleApi } from '../../src/sheet/google-api.ts';
 import { createGoogleSheet } from '../../src/sheet/google.ts';
 import { TABS, type Tab } from '../../src/sheet/index.ts';
-import type { RawCell, RawRow } from '../../src/sheet/rows.ts';
+import type { RawRow } from '../../src/sheet/rows.ts';
+import { cell } from '../google-cell.ts';
 import type { SheetDriver } from '../sheet-contract.ts';
 
 /** An error whose message holds nothing from the sheet, so it may be shown. */
@@ -30,7 +31,7 @@ export class SafeError extends Error {
 /** Where the player keeps the copy's ID and its key (#3). Only ever read. */
 export const TEST_ENV_FILE = join(homedir(), '.config/poker-logger/test.env');
 /** Where the undo record is kept: outside the repo, and not beside the player's settings. */
-export const STATE_DIR = join(process.env.XDG_STATE_HOME || join(homedir(), '.local/state'), 'poker-logger/google-tests');
+const STATE_DIR = join(process.env.XDG_STATE_HOME || join(homedir(), '.local/state'), 'poker-logger/google-tests');
 
 /** How the title of a tab that a test adds must start: undoing takes such a tab out. */
 export const EXTRA_TAB = 'poker-logger test tab';
@@ -71,6 +72,9 @@ interface TabState {
   tables: { tableId: string; range: { endRowIndex?: number } }[];
   merges: object[];
   charts: object[];
+  conditionalFormats: object[];
+  filters: object[];
+  protectedRanges: object[];
   /** By address, such as `B12`; empty cells are left out. */
   cells: Record<string, CellState>;
 }
@@ -159,7 +163,7 @@ export async function openTestCopy({
         await api.reading((get) =>
           get(
             new URLSearchParams({
-              fields: `sheets(properties(sheetId,title,gridProperties),tables,merges,charts,data.rowData.values(${CELL_FIELDS}))`,
+              fields: `sheets(properties(sheetId,title,gridProperties),tables,merges,charts,conditionalFormats,basicFilter,filterViews,protectedRanges,data.rowData.values(${CELL_FIELDS}))`,
             }),
           ),
         ),
@@ -200,7 +204,7 @@ export async function openTestCopy({
     const typedCells = (sheet: number, row: number, cells: RawRow) => ({
       updateCells: {
         start: { sheetId: sheet, rowIndex: row - 1, columnIndex: 0 },
-        rows: [{ values: cells.map(typedCell) }],
+        rows: [{ values: cells.map((c) => cell(c) ?? {}) }],
         fields: 'userEnteredValue',
       },
     });
@@ -294,7 +298,7 @@ export function changes(before: Snapshot, after: Snapshot): string[] {
     const a = before.tabs.find((t) => t.title === title);
     const b = after.tabs.find((t) => t.title === title);
     if (!a || !b) return [`${title}: tab`];
-    const layout = (['sheetId', 'grid', 'tables', 'merges', 'charts'] as const).filter((part) => !same(a[part], b[part]));
+    const layout = (['sheetId', 'grid', 'tables', 'merges', 'charts', 'conditionalFormats', 'filters', 'protectedRanges'] as const).filter((part) => !same(a[part], b[part]));
     return [
       ...layout.map((part) => `${title}: ${part}`),
       ...changedCells(a, b).map(({ at, contents }) => `${title}!${at}${contents ? '' : ' (format)'}`),
@@ -362,9 +366,13 @@ function toSnapshot(found: unknown): Snapshot {
     tables?: TabState['tables'];
     merges?: object[];
     charts?: object[];
+    conditionalFormats?: object[];
+    basicFilter?: object;
+    filterViews?: object[];
+    protectedRanges?: object[];
     data?: { rowData?: { values?: CellState[] }[] }[];
   }
-  const tabs = (found as { sheets: Found[] }).sheets.map(({ properties, tables = [], merges = [], charts = [], data }) => {
+  const tabs = (found as { sheets: Found[] }).sheets.map(({ properties, tables = [], merges = [], charts = [], conditionalFormats = [], basicFilter, filterViews = [], protectedRanges = [], data }) => {
     const cells: Record<string, CellState> = {};
     (data?.[0]?.rowData ?? []).forEach(({ values = [] }, row) =>
       values.forEach((c, column) => {
@@ -372,7 +380,7 @@ function toSnapshot(found: unknown): Snapshot {
         if (Object.keys(kept).length > 0) cells[`${String.fromCharCode(65 + column)}${row + 1}`] = kept;
       }),
     );
-    return { sheetId: properties.sheetId ?? 0, title: properties.title, grid: properties.gridProperties, tables, merges, charts, cells };
+    return { sheetId: properties.sheetId ?? 0, title: properties.title, grid: properties.gridProperties, tables, merges, charts, conditionalFormats, filters: [...(basicFilter ? [basicFilter] : []), ...filterViews], protectedRanges, cells };
   });
   return { tabs };
 }
@@ -387,7 +395,9 @@ function describe(state: Snapshot): string {
     const cells = state.tabs.find((t) => t.title === TABS[tab])?.cells ?? {};
     return Object.entries(cells).filter(([at, c]) => /^A\d+$/.test(at) && at !== 'A1' && c.userEnteredValue).length;
   };
-  return `${rows('sessions')} Session rows, ${rows('transfers')} Transfer rows, typed cells and formulas ${hash(canonical(typed))}, everything ${hash(canonical(state))}`;
+  const count = (part: 'conditionalFormats' | 'filters' | 'protectedRanges') => state.tabs.reduce((sum, t) => sum + t[part].length, 0);
+  const layout = `${count('conditionalFormats')} conditional formats, ${count('filters')} filters, ${count('protectedRanges')} protected ranges`;
+  return `${rows('sessions')} Session rows, ${rows('transfers')} Transfer rows, ${layout}, typed cells and formulas ${hash(canonical(typed))}, everything ${hash(canonical(state))}`;
 }
 
 const rowOf = (at: string): number => Number(at.slice(1));
@@ -402,14 +412,6 @@ const canonical = (thing: unknown): string =>
       ? Object.fromEntries(Object.entries(value).toSorted(([a], [b]) => (a < b ? -1 : 1)))
       : value,
   ) ?? '';
-
-function typedCell(cell: RawCell): object {
-  if (cell === null) return {};
-  if (typeof cell === 'number') return { userEnteredValue: { numberValue: cell } };
-  if (cell.startsWith('=')) return { userEnteredValue: { formulaValue: cell } };
-  const day = (Date.parse(`${cell}T00:00:00Z`) - Date.parse('1899-12-30T00:00:00Z')) / 86_400_000;
-  return { userEnteredValue: Number.isNaN(day) ? { stringValue: cell } : { numberValue: day } };
-}
 
 /** Whole and on the disk before it has its name: a run may be killed at any moment. */
 function writeRecord(file: string, snapshot: Snapshot): void {

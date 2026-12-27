@@ -41,6 +41,19 @@ describe('The Tailscale login', () => {
     expect((await server.request('GET', path)).status).toBe(200);
   });
 
+  it.each(['not a host', '[', 'a/b'])('refuses one whose Host is "%s" with 403 too when the login is missing', async (host) => {
+    const { port } = new URL((await serverWithPage()).url);
+    const status = (headers: Record<string, string>) =>
+      new Promise((resolve, reject) => {
+        httpRequest({ host: '127.0.0.1', port, path: '/', headers: { host, ...headers } }, (res) => resolve(res.resume().statusCode))
+          .on('error', reject)
+          .end();
+      });
+    expect(await status({})).toBe(403);
+    expect(await status({ 'tailscale-user-login': 'someone@example.com' })).toBe(403);
+    expect(await status({ 'tailscale-user-login': LOGIN })).toBe(400);
+  });
+
   it('refuses a write without the login, even from the app’s own page', async () => {
     const server = await serverWithPage();
     const res = await server.request('POST', '/api/nothing-here', {

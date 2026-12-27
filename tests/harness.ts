@@ -4,6 +4,7 @@
 import { onTestFinished } from 'vitest';
 import { startServer } from '../src/server/server.ts';
 import { createFakeSheet, type FakeSeed, type FakeSheet } from '../src/sheet/fake.ts';
+import type { ResultsSheet } from '../src/sheet/index.ts';
 import { tempDir } from './temp-dir.ts';
 
 /** The account the test server lets in. */
@@ -16,14 +17,18 @@ export interface RequestOptions {
   headers?: Record<string, string | null>;
 }
 
-export interface TestServer {
+/** The real server on a free port, over any sheet. */
+export interface ServedSheet {
   /** e.g. http://127.0.0.1:41234 */
   url: string;
-  /** The sheet behind the server. */
-  sheet: FakeSheet;
   request(method: string, path: string, options?: RequestOptions): Promise<Response>;
   /** GETs `path` and returns its JSON, failing unless the answer is 200. */
   getJson<T>(path: string): Promise<T>;
+}
+
+export interface TestServer extends ServedSheet {
+  /** The sheet behind the server. */
+  sheet: FakeSheet;
 }
 
 export interface TestServerOptions {
@@ -40,6 +45,11 @@ export async function startTestServer(
   options: TestServerOptions = {},
 ): Promise<TestServer> {
   const sheet = Object.assign(createFakeSheet(seed), { madeUp: options.madeUp ?? true });
+  return { ...(await serve(sheet, options)), sheet };
+}
+
+/** Serves `sheet` until the test ends. */
+export async function serve(sheet: ResultsSheet, options: Omit<TestServerOptions, 'madeUp'> = {}): Promise<ServedSheet> {
   const server = await startServer({
     sheet,
     access: { login: LOGIN },
@@ -66,7 +76,6 @@ export async function startTestServer(
 
   return {
     url: server.url,
-    sheet,
     request,
     async getJson<T>(path: string) {
       const res = await request('GET', path);

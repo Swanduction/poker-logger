@@ -11,7 +11,7 @@ export interface Period {
 
 /** One Session of the Period, as the graphs plot it. */
 export interface StatsPoint {
-  /** The Session's row in the sheet. */
+  /** The Session's row in the sheet. The page doesn't use it: the tests compare the sheet's own figures by it. */
   row: number;
   date: CalendarDate;
   /** Profit from the start of the Period up to and including this Session. */

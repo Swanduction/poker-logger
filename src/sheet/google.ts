@@ -11,6 +11,13 @@
 // new row, and the answer to every add is checked for the values it wrote. A row filled in
 // place (a Transfer, an edit, a Session in a free row of the table) could overwrite what
 // was typed there in that moment: Google has no write that depends on what a cell holds.
+//
+// After a write with no answer that moment lasts until Google has applied it or given up,
+// some three minutes. The server lets no other add or edit begin meanwhile. A row that lands
+// so late is still whole, formulas included, since they go in the same batchUpdate. But a
+// Session appended below a row the player typed in those minutes gets its formulas in the
+// place that was free when the app looked, not beside its values, and a Transfer
+// or edit goes over what was typed in its place, as above.
 import { createGoogleApi, ReadRefused, type Get, type GoogleApiOptions } from './google-api.ts';
 import {
   SheetError,
@@ -18,13 +25,12 @@ import {
   type AddOptions,
   type AddOutcome,
   type EditOutcome,
-  type InRow,
   type ResultsSheet,
   type SheetContents,
   type Tab,
-  type UnreadableRow,
+  type WriteOptions,
 } from './index.ts';
-import { isBlank, rowRules, type RawCell, type RawRow, type RowRules } from './rows.ts';
+import { isBlank, readable, rowRules, unreadable, type RawCell, type RawRow, type RowRules } from './rows.ts';
 
 /** The Google Sheets table that holds the Sessions. */
 const TABLE = 'Sessions';
@@ -78,7 +84,7 @@ export function createGoogleSheet(options: GoogleApiOptions): ResultsSheet {
     tab: Tab,
     rules: RowRules<T>,
     value: T,
-    { addAnyway = false }: AddOptions = {},
+    { addAnyway = false, signal }: AddOptions = {},
   ): Promise<AddOutcome<T>> {
     const plan = await api.reading(async (get) => {
       const found =
@@ -87,12 +93,12 @@ export function createGoogleSheet(options: GoogleApiOptions): ResultsSheet {
           : await readTab(get, tab, TYPED_RANGE[tab], 'properties(sheetId,title,gridProperties.rowCount),data.rowData.values.effectiveValue');
       const rows = typedRows(tab, found);
       checkHeaders(tab, rows);
-      const matches = addAnyway ? [] : readable(rules, rows).filter((r) => rules.same(r, value));
+      const matches = addAnyway ? [] : readable(rules, underHeader(rows), 2).filter((r) => rules.same(r, value));
       if (matches.length > 0) return { matches };
       const last = rows.findLastIndex((cells, i) => i > 0 && !isBlank(cells)) + 1 || 1;
       const cells = googleRow(rules.write(value));
       return tab === 'sessions' ? sessionPlan(found, last, cells) : transferPlan(found, last, cells);
-    });
+    }, signal);
     if ('matches' in plan) return { kind: 'matching', matches: plan.matches };
 
     const { row, requests } = plan;
@@ -124,18 +130,19 @@ export function createGoogleSheet(options: GoogleApiOptions): ResultsSheet {
     row: number,
     expected: T,
     to: T,
+    { signal }: WriteOptions = {},
   ): Promise<EditOutcome<T>> {
     const { sheetId, rows, now } = await api.reading(async (get) => {
       // The whole column, not the one row: Google refuses a range past the tab's end.
       const found = await readTab(get, tab, TYPED_RANGE[tab], 'properties(sheetId,title),data.rowData.values.effectiveValue');
       const rows = typedRows(tab, found);
-      return { sheetId: idOf(found), rows, now: readable(rules, rows).find((r) => r.row === row) ?? null };
-    });
+      return { sheetId: idOf(found), rows, now: readable(rules, underHeader(rows), 2).find((r) => r.row === row) ?? null };
+    }, signal);
     if (now === null || !rules.same(now, expected)) return { kind: 'changed', now };
     checkHeaders(tab, rows);
-    const was = rules.write(expected);
-    const requests = googleRow(rules.write(to)).flatMap((cell, column) =>
-      rules.write(to)[column] === was[column] ? [] : [writeCells(sheetId, row, [cell], column)],
+    const [was, will] = [rules.write(expected), rules.write(to)];
+    const requests = googleRow(will).flatMap((cell, column) =>
+      will[column] === was[column] ? [] : [writeCells(sheetId, row, [cell], column)],
     );
     if (requests.length > 0) await api.write({ requests });
     return { kind: 'edited', edited: { ...to, row } };
@@ -154,17 +161,19 @@ export function createGoogleSheet(options: GoogleApiOptions): ResultsSheet {
         const transfers = tabNamed(tabs, 'transfers');
         const sessionRows = typedRows('sessions', sessions);
         const transferRows = typedRows('transfers', transfers);
+        checkHeaders('sessions', sessionRows);
+        checkHeaders('transfers', transferRows);
         return {
-          sessions: readable(rowRules.sessions, sessionRows),
-          transfers: readable(rowRules.transfers, transferRows),
+          sessions: readable(rowRules.sessions, underHeader(sessionRows), 2),
+          transfers: readable(rowRules.transfers, underHeader(transferRows), 2),
           smoothingRate: smoothingRate(sessions),
-          unreadableRows: [...unreadable('sessions', sessionRows), ...unreadable('transfers', transferRows)],
+          unreadableRows: [...unreadable('sessions', underHeader(sessionRows), 2), ...unreadable('transfers', underHeader(transferRows), 2)],
         } satisfies SheetContents;
       }),
     addSession: (session, addOptions) => add('sessions', rowRules.sessions, session, addOptions),
     addTransfer: (transfer, addOptions) => add('transfers', rowRules.transfers, transfer, addOptions),
-    editSession: (row, expected, to) => edit('sessions', rowRules.sessions, row, expected, to),
-    editTransfer: (row, expected, to) => edit('transfers', rowRules.transfers, row, expected, to),
+    editSession: (row, expected, to, how) => edit('sessions', rowRules.sessions, row, expected, to, how),
+    editTransfer: (row, expected, to, how) => edit('transfers', rowRules.transfers, row, expected, to, how),
   };
 }
 
@@ -210,6 +219,9 @@ function typedRows(tab: Tab, { data = [] }: GoogleTab): RawCell[][] {
   );
 }
 
+/** The tab's rows from row 2 on, given those from row 1. */
+const underHeader = (rows: RawCell[][]): RawCell[][] => rows.slice(1);
+
 function rawCell(cell: Cell | undefined): RawCell {
   const value = cell?.effectiveValue;
   if (value === undefined) return null;
@@ -217,19 +229,14 @@ function rawCell(cell: Cell | undefined): RawCell {
   return value.numberValue ?? value.stringValue ?? String(value.boolValue ?? value.errorValue?.type ?? 'error');
 }
 
-/** The readable rows under the header, given the tab's rows from row 1. */
-function readable<T extends object>(rules: RowRules<T>, rows: RawRow[]): InRow<T>[] {
-  return rows.flatMap((cells, i) => {
-    const reading = i === 0 ? null : rules.read(cells);
-    return reading?.kind === 'readable' ? [{ row: i + 1, ...reading.value }] : [];
-  });
-}
-
-function unreadable(tab: Tab, rows: RawRow[]): UnreadableRow[] {
-  return rows.flatMap((cells, i) => {
-    const reading = i === 0 ? null : rowRules[tab].read(cells);
-    return reading?.kind === 'unreadable' ? [{ tab: TABS[tab], row: i + 1, reason: reading.reason }] : [];
-  });
+/** Refuses to read or write under headers that say the typed columns aren't where they were. */
+function checkHeaders(tab: Tab, [headers = []]: RawRow[]): void {
+  if (HEADERS[tab].every((header, i) => String(headers[i] ?? '').trim() === header)) return;
+  const places = HEADERS[tab].map((header, i) => `"${header}" in column ${'ABC'[i]}`);
+  throw new SheetError(
+    'did-not-happen',
+    `Row 1 of "${TABS[tab]}" must have ${places.slice(0, -1).join(', ')} and ${places.at(-1)}. Put the columns or their headers back.`,
+  );
 }
 
 /** The rate beside its label in J and K, wherever in the block that is. */
@@ -253,16 +260,6 @@ function smoothingRate({ data = [] }: GoogleTab): number {
 }
 
 // Writing
-
-/** Refuses to write under headers that say the typed columns aren't where they were. */
-function checkHeaders(tab: Tab, [headers = []]: RawRow[]): void {
-  if (HEADERS[tab].every((header, i) => String(headers[i] ?? '').trim() === header)) return;
-  const places = HEADERS[tab].map((header, i) => `"${header}" in column ${'ABC'[i]}`);
-  throw new SheetError(
-    'did-not-happen',
-    `Row 1 of "${TABS[tab]}" must have ${places.slice(0, -1).join(', ')} and ${places.at(-1)}. Put the columns or their headers back.`,
-  );
-}
 
 interface Plan {
   /** Where the new row goes. */
@@ -307,7 +304,7 @@ function sessionPlan(tab: GoogleTab, last: number, cells: Cell[]): Plan {
     requests: [
       // A row left free inside the table is filled in place. An append would skip one that
       // still holds its formulas. The append needs the sheetId too, though Google's docs say
-      // tableId is enough: without it the table grows, but the values overwrite a row of the
+      // tableId is enough: without the sheetId the table grows, but the values overwrite a row of the
       // tab whose ID is 0.
       row <= end
         ? writeCells(sheetId, row, cells)
@@ -336,8 +333,15 @@ function transferPlan(tab: GoogleTab, last: number, cells: Cell[]): Plan {
     requests: [
       ...(missing > 0 ? [{ appendDimension: { sheetId, dimension: 'ROWS', length: missing } }] : []),
       writeCells(sheetId, row, cells),
-      // The header is no format to copy.
-      ...(last > 1 ? [paste('PASTE_FORMAT', sheetId, last, row, 0, TYPED.transfers)] : []),
+      last > 1
+        ? paste('PASTE_FORMAT', sheetId, last, row, 0, TYPED.transfers)
+        : { // The header is no format to copy, so the first Transfer gets the sheet's own for a date and for money.
+            updateCells: {
+              start: { sheetId, rowIndex: row - 1, columnIndex: 0 },
+              rows: [{ values: ['DATE', 'CURRENCY'].map((type) => ({ userEnteredFormat: { numberFormat: { type } } })) }],
+              fields: 'userEnteredFormat.numberFormat',
+            },
+          },
     ],
   };
 }

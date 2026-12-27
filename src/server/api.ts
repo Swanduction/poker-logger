@@ -1,9 +1,7 @@
 // The HTTP API under /api: joins the sheet to the page. It keeps no copy of the sheet;
 // every request reads it afresh.
 //
-// Writes take turns: one starts only when the one before it has been answered by the
-// sheet, so the sheet module's own checks (a matching row, a changed row) see everything
-// written before. That relies on the sheet answering every call in the end.
+// Writes are done one at a time, each once: writes.ts says how.
 //
 // Every error is an ErrorBody. A failing sheet answers 500, never 502, 503 or 504:
 // those come only from Tailscale, and mean this PC's server can't be reached.
@@ -12,6 +10,7 @@ import {
   checkSession,
   checkTransfer,
   dateAt,
+  isForMadeUp,
   type Checked,
   type EntryFault,
   type Given,
@@ -24,22 +23,24 @@ import {
   type EditOutcome,
   type InRow,
   type ResultsSheet,
+  type WriteOptions,
 } from '../sheet/index.ts';
 import { isCalendarDate, rowRules } from '../sheet/rows.ts';
 import { calculateStats, inDateOrder, type Period } from '../stats/index.ts';
-import type { AddBody, EditBody, ErrorBody, ErrorKind, ForSheet, ResultsAnswer } from './answers.ts';
+import type { AddBody, EditBody, ErrorBody, ErrorKind, ForSheet, OneSend, ResultsAnswer } from './answers.ts';
+import { eachOnce, inTurn } from './writes.ts';
 
 export interface ApiOptions {
   sheet: ResultsSheet;
   now: () => Date;
 }
 
-/** One kind of entry: how it is checked, compared, and reached in the sheet. */
-interface EntryKind<T> {
+/** How entries of one kind are checked, compared, and reached in the sheet. */
+interface EntryHandling<T> {
   check(given: Given<T>, latest: CalendarDate): Checked<T>;
   same(a: T, b: T): boolean;
   add(value: T, options: AddOptions): Promise<AddOutcome<T>>;
-  edit(row: number, expected: T, to: T): Promise<EditOutcome<T>>;
+  edit(row: number, expected: T, to: T, options: WriteOptions): Promise<EditOutcome<T>>;
   /** The kind's readable rows, read afresh. */
   rows(): Promise<InRow<T>[]>;
 }
@@ -71,13 +72,12 @@ export function createApi({ sheet, now }: ApiOptions): Hono {
 
   api.get('/results', async (c) => {
     const period = readPeriod(c.req.query('from'), c.req.query('to'));
-    const contents = await sheet.read();
+    const { smoothingRate, ...contents } = await sheet.read();
     const sessions = inDateOrder(contents.sessions);
     const answer: ResultsAnswer = {
       ...contents,
       sessions,
-      stats: calculateStats({ ...contents, sessions }, period),
-      readAt: now().toISOString(),
+      stats: calculateStats({ ...contents, sessions, smoothingRate }, period),
       madeUp,
     };
     return c.json(answer);
@@ -85,12 +85,27 @@ export function createApi({ sheet, now }: ApiOptions): Hono {
 
   /** Lets an add or edit through only when it is for this sheet. */
   const requireThisSheet = (given: Given<ForSheet>): void => {
-    if ((given.madeUp !== false) !== madeUp) throw new OtherSheet(madeUp);
+    if (isForMadeUp(given.madeUp) !== madeUp) throw new OtherSheet(madeUp, given.madeUp !== undefined);
   };
 
-  const takeTurn = turns();
+  const takeTurn = inTurn();
+  const once = eachOnce();
 
-  function routes<T>(path: string, kind: EntryKind<T>): void {
+  /**
+   * Answers an add or edit with what `work` gives for its body. The same request again gets
+   * the same answer. "The same" is to the letter, so no two entries share one, whatever
+   * their IDs. One without an ID, as from a page older than IDs, is always done.
+   */
+  async function answerOnce<B extends object>(c: Context, work: (body: B) => Promise<object>): Promise<Response> {
+    const body = await readObject<B & Given<OneSend>>(c);
+    const outcome =
+      typeof body.sendId === 'string'
+        ? await once([c.req.method, c.req.path, await c.req.text()].join('\n'), () => work(body))
+        : await work(body);
+    return c.json(outcome);
+  }
+
+  function routes<T>(path: string, kind: EntryHandling<T>): void {
     /** The entry in `given`, or an InvalidEntry thrown. */
     const valid = (given: Given<T>): T => {
       const result = kind.check(given, dayAfter(now()));
@@ -98,39 +113,41 @@ export function createApi({ sheet, now }: ApiOptions): Hono {
       return result.value;
     };
 
-    api.post(path, async (c) => {
-      const body = await readObject<Given<AddBody<T>>>(c);
-      requireThisSheet(body);
-      const value = valid(body);
-      return c.json(await takeTurn(() => kind.add(value, { addAnyway: body.addAnyway === true })));
-    });
+    api.post(path, (c) =>
+      answerOnce<Given<AddBody<T>>>(c, async (body) => {
+        requireThisSheet(body);
+        const value = valid(body);
+        return takeTurn((signal) => kind.add(value, { addAnyway: body.addAnyway === true, signal }));
+      }),
+    );
 
-    api.put(`${path}/:row{[0-9]+}`, async (c) => {
-      const row = Number(c.req.param('row'));
-      const body = await readObject<Given<EditBody<T>>>(c);
-      if (!isObject(body.expected) || !isObject(body.to)) {
-        throw new BadRequest('An edit needs the values the row held, and the new ones.');
-      }
-      requireThisSheet(body);
-      // Only ever compared with the row, so values that make no sense just don't match.
-      const expected = body.expected as T;
-      const to = valid(body.to as Given<T>);
-      return c.json(await takeTurn(() => edit(kind, row, expected, to)));
-    });
+    api.put(`${path}/:row{[0-9]+}`, (c) =>
+      answerOnce<Given<EditBody<T>>>(c, async (body) => {
+        const row = Number(c.req.param('row'));
+        if (!isObject(body.expected) || !isObject(body.to)) {
+          throw new BadRequest('An edit needs the values the row held, and the new ones.');
+        }
+        requireThisSheet(body);
+        // Only ever compared with the row, so values that make no sense just don't match.
+        const expected = body.expected as T;
+        const to = valid(body.to as Given<T>);
+        return takeTurn((signal) => edit(kind, row, expected, to, { signal }));
+      }),
+    );
   }
 
   routes('/sessions', {
     check: checkSession,
     same: rowRules.sessions.same,
     add: (value, options) => sheet.addSession(value, options),
-    edit: (row, expected, to) => sheet.editSession(row, expected, to),
+    edit: (row, expected, to, options) => sheet.editSession(row, expected, to, options),
     rows: async () => (await sheet.read()).sessions,
   });
   routes('/transfers', {
     check: checkTransfer,
     same: rowRules.transfers.same,
     add: (value, options) => sheet.addTransfer(value, options),
-    edit: (row, expected, to) => sheet.editTransfer(row, expected, to),
+    edit: (row, expected, to, options) => sheet.editTransfer(row, expected, to, options),
     rows: async () => (await sheet.read()).transfers,
   });
 
@@ -144,11 +161,14 @@ class BadRequest extends Error {}
 
 /** An entry for made-up data sent to the player's own sheet, or the other way round. */
 class OtherSheet extends Error {
-  constructor(madeUp: boolean) {
+  /** `madeUp` is what this sheet holds, and `said` whether the entry said which it is for. */
+  constructor(madeUp: boolean, said: boolean) {
     super(
-      madeUp
-        ? 'Nothing was written: this entry is for your own sheet, and the app shows made-up data now.'
-        : 'Nothing was written: this entry was made before the app showed your own sheet. Discard it, and enter it again if it is real.',
+      !said
+        ? 'Nothing was written: the app had not loaded when this entry was saved, so it does not say which sheet it is for.'
+        : madeUp
+          ? 'Nothing was written: this entry is for your own sheet, and the app shows made-up data now.'
+          : 'Nothing was written: this entry was made before the app showed your own sheet. Discard it, and enter it again if it is real.',
     );
   }
 }
@@ -167,23 +187,13 @@ class InvalidEntry extends Error {
  * Edits a row, except that nothing is written when it already holds `to`: an edit that
  * changes nothing, or one that landed before though its answer was lost.
  */
-async function edit<T>(kind: EntryKind<T>, row: number, expected: T, to: T): Promise<EditOutcome<T>> {
+async function edit<T>(kind: EntryHandling<T>, row: number, expected: T, to: T, options: WriteOptions): Promise<EditOutcome<T>> {
   const outcome: EditOutcome<T> = kind.same(expected, to)
     ? { kind: 'changed', now: (await kind.rows()).find((r) => r.row === row) ?? null }
-    : await kind.edit(row, expected, to);
+    : await kind.edit(row, expected, to, options);
   return outcome.kind === 'changed' && outcome.now !== null && kind.same(outcome.now, to)
     ? { kind: 'edited', edited: outcome.now }
     : outcome;
-}
-
-/** Gives a function that runs each task it is handed once those before it have ended, well or badly. */
-function turns(): <R>(task: () => Promise<R>) => Promise<R> {
-  let last: Promise<unknown> = Promise.resolve();
-  return (task) => {
-    const mine = last.then(task);
-    last = mine.catch(() => {});
-    return mine;
-  };
 }
 
 /** The date after `moment`'s, by the server's own time zone: the latest it can be on the phone. */

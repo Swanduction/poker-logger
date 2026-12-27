@@ -65,12 +65,18 @@ function checked<T>(fields: { field: EntryField; message: string | null }[], val
   return faults.length === 0 ? { ok: true, value: value() } : { ok: false, faults };
 }
 
+/**
+ * Whether an add or edit is for made-up data, by what it says of itself. One that doesn't say
+ * counts as made-up, so that it never reaches the player's own sheet.
+ */
+export const isForMadeUp = (madeUp: unknown): boolean => madeUp !== false;
+
 const isMissing = (given: unknown): boolean => given === undefined || given === null || given === '';
 
 function dateFault(date: unknown, latest: CalendarDate): string | null {
   if (isMissing(date)) return 'Enter a real date.';
   if (typeof date !== 'string' || !isCalendarDate(date)) return 'That date doesn’t exist.';
-  // A Google sheet has no dates before 1900, and a year typed as "26" arrives as 0026.
+  // No entry is that old: a year typed as "26" arrives as 0026.
   if (date < '1900-01-01') return 'The date is before 1900.';
   return date > latest ? 'The date is in the future.' : null;
 }

@@ -1,12 +1,10 @@
 // The first page: the Sessions list one tap away on made-up data, what it says when the sheet can't be
 // read, and what Android needs to offer to install the app. The last group checks the
 // controls of the `app` fixture itself, which every browser test leans on.
-import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import type { Locator, Page } from '@playwright/test';
-import { BUILT_PAGE_DIR } from '../src/server/server.ts';
 import { sidewaysOverflow } from './layout.ts';
+import { titled, withNextBuild } from './next-build.ts';
+import { cells, open } from './reading.ts';
 import { expect, test } from './serve.ts';
 
 test.use({
@@ -23,24 +21,12 @@ test.use({
 
 const sessionList = (page: Page): Locator => page.getByRole('table', { name: 'Sessions' });
 
-/** Goes from the open page to the Sessions list, wherever the page keeps it: behind its own link. */
-async function openSessionList(page: Page): Promise<void> {
-  await page.getByRole('navigation').getByRole('link', { name: 'Sessions' }).click();
-  await expect(page.getByRole('heading', { name: 'Sessions' })).toBeVisible();
-}
-
-/** The text of each cell of each Session listed, top first. */
-const listed = async (page: Page): Promise<string[][]> => {
-  const rows = await sessionList(page).getByRole('row').filter({ has: page.getByRole('cell') }).all();
-  return Promise.all(rows.map((row) => row.getByRole('cell').allInnerTexts()));
-};
-
 test('The Sessions list shows Sessions newest first, with date, hours and Result', async ({ page }) => {
   await page.goto('/');
-  await openSessionList(page);
+  await open(page, 'Sessions');
 
   await expect(sessionList(page)).toBeVisible();
-  expect(await listed(page)).toEqual([
+  expect(await cells(sessionList(page))).toEqual([
     ['Feb 14, 2026', '8', '−$410'],
     ['Mar 1, 2025', '5', '$0'],
     ['Feb 10, 2025', '6.5', '$1,325'],
@@ -70,7 +56,7 @@ test('When the sheet cannot be read the page says so, and trying again shows the
 
   await page.getByRole('button', { name: 'Try again' }).click();
 
-  await openSessionList(page);
+  await open(page, 'Sessions');
   await expect(sessionList(page)).toBeVisible();
   await expect(page.getByRole('alert')).toBeHidden();
 });
@@ -82,7 +68,7 @@ test('When the server cannot be reached the page says so and offers to try again
 
   app.answerNormally();
   await page.getByRole('button', { name: 'Try again' }).click();
-  await openSessionList(page);
+  await open(page, 'Sessions');
   await expect(sessionList(page)).toBeVisible();
 });
 
@@ -91,7 +77,7 @@ test.describe('With nothing in the sheet', () => {
 
   test('The page says there are no Sessions', async ({ page }) => {
     await page.goto('/');
-    await openSessionList(page);
+    await open(page, 'Sessions');
     await expect(page.getByText('No Sessions yet')).toBeVisible();
   });
 });
@@ -145,12 +131,7 @@ test.describe('The app fixture', () => {
   });
 
   test('stops, and starts again on the same port with the same sheet and another build', async ({ page, context, app }) => {
-    const build = mkdtempSync(join(tmpdir(), 'poker-logger-e2e-'));
-    try {
-      cpSync(BUILT_PAGE_DIR, build, { recursive: true });
-      const index = join(build, 'index.html');
-      writeFileSync(index, readFileSync(index, 'utf8').replace(/<title>.*<\/title>/, '<title>Next build</title>'));
-
+    await withNextBuild((index) => titled(index, 'Next build'), async (build) => {
       await page.goto('/');
       await expect(page).toHaveTitle('Poker Logger');
       await app.stop();
@@ -162,11 +143,9 @@ test.describe('The app fixture', () => {
 
       await page.goto('/');
       await expect(page).toHaveTitle('Next build');
-      await openSessionList(page);
+      await open(page, 'Sessions');
       await expect(sessionList(page)).toBeVisible();
-      expect((await listed(page))[0]).toEqual(['Feb 14, 2026', '9', '−$410']);
-    } finally {
-      rmSync(build, { recursive: true, force: true });
-    }
+      expect((await cells(sessionList(page)))[0]).toEqual(['Feb 14, 2026', '9', '−$410']);
+    });
   });
 });

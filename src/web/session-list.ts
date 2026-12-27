@@ -1,7 +1,8 @@
 // Every Session, newest first. A Session's date opens it for editing.
 import { Component, computed, input } from '@angular/core';
 import type { InRow, Session } from '../sheet/index.ts';
-import { describeEntry, formatDate, formatHours, formatMoney } from './format.ts';
+import { describeEntry } from './entry-kinds.ts';
+import { formatDate, formatHours, formatMoney } from './format.ts';
 
 @Component({
   selector: 'session-list',

@@ -1,11 +1,15 @@
 // What the player should know whatever screen is open: what is kept on this phone because
 // the sheet isn't known to hold it, and how saves ended whose form is no longer on screen.
 // While a form is open, the Unsaved Entries are a line each, with nothing to tap.
+//
+// Each notice's data-row, the row it is about or `add`, is there for e2e/doubts.spec.ts alone.
 import { Component, computed, inject, signal } from '@angular/core';
 import type { Draft } from './draft.ts';
-import { describeEntry, formatTimes } from './format.ts';
+import { describeEntry, KINDS } from './entry-kinds.ts';
+import { formatTimes } from './format.ts';
+import { Results } from './results.ts';
 import { NOT_NOTED, Saves, type Notice } from './saves.ts';
-import { Tries, VERDICTS, type Sent, type Try } from './tries.ts';
+import { OVERSHADOWED, Tries, VERDICTS, type Sent, type Try } from './tries.ts';
 
 @Component({
   selector: 'save-notices',
@@ -50,7 +54,9 @@ import { Tries, VERDICTS, type Sent, type Try } from './tries.ts';
                 @if (reason(each); as reason) {
                   <p>{{ reason }}</p>
                 }
-                @if (each.unknown) {
+                @if (asksSheet(each)) {
+                  <p>The app now shows {{ results.madeUp() ? 'made-up data' : 'your own sheet' }}. Is this {{ noun(each) }} for it?</p>
+                } @else if (each.unknown) {
                   <p>Retry checks the sheet first.</p>
                 }
               }
@@ -67,6 +73,8 @@ import { Tries, VERDICTS, type Sent, type Try } from './tries.ts';
                 <div class="actions">
                   @if (each.last?.kind === 'matching') {
                     <button type="button" [disabled]="busy(each)" (click)="saves.retry(each, { addAnyway: true })">Save anyway</button>
+                  } @else if (asksSheet(each)) {
+                    <button type="button" [disabled]="busy(each)" (click)="saves.retry(each, { forShown: true })">Yes, save it</button>
                   } @else {
                     <button type="button" [disabled]="busy(each)" (click)="saves.retry(each)">Retry</button>
                   }
@@ -117,6 +125,7 @@ import { Tries, VERDICTS, type Sent, type Try } from './tries.ts';
 export class SaveNotices {
   protected readonly saves = inject(Saves);
   protected readonly tries = inject(Tries);
+  protected readonly results = inject(Results);
   /** What the player is asked about discarding: a try's ID, or a damaged entry's key. */
   protected readonly discarding = signal<IDBValidKey | null>(null);
 
@@ -133,6 +142,11 @@ export class SaveNotices {
     return sending || this.saves.underWay(id);
   }
 
+  /** Whether to ask if an entry is for the sheet the app shows: nobody knew which that was when it was saved. */
+  protected asksSheet({ madeUp }: Try): boolean {
+    return madeUp === null && this.results.madeUp() !== null;
+  }
+
   protected edit({ id }: Try): void {
     location.hash = `#unsaved-${id}`;
   }
@@ -143,7 +157,7 @@ export class SaveNotices {
   }
 
   protected noun({ entry }: Sent): string {
-    return entry.kind === 'session' ? 'Session' : 'Transfer';
+    return KINDS[entry.kind].noun;
   }
 
   protected matches({ last }: Try): number {
@@ -159,7 +173,7 @@ export class SaveNotices {
   protected reason(each: Try): string {
     const { id, last } = each;
     const said = last?.kind === 'failed' ? last.message : last?.kind === 'invalid' ? last.faults.map(({ message }) => message).join(' ') : '';
-    const other = this.tries.verdict(id, each) === 'overshadowed' ? 'Another try with the same values may be in your sheet.' : '';
+    const other = this.tries.verdict(id, each) === 'overshadowed' ? OVERSHADOWED : '';
     return [said, other].filter((text) => text !== '').join(' ');
   }
 

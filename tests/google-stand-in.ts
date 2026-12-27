@@ -9,21 +9,12 @@ import { generateKeyPairSync } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { RawRow } from '../src/sheet/rows.ts';
+import { cell, type TypedCell } from './google-cell.ts';
 import { tempDir } from './temp-dir.ts';
 
 export const SHEET_ID = 'made-up-sheet-id';
 export const ACCOUNT = 'robot@made-up.example';
 
-interface Value {
-  numberValue?: number;
-  stringValue?: string;
-  boolValue?: boolean;
-  formulaValue?: string;
-}
-export interface StandInCell {
-  userEnteredValue?: Value;
-  userEnteredFormat?: object;
-}
 interface Range {
   sheetId?: number;
   startRowIndex?: number;
@@ -36,8 +27,9 @@ export interface StandInTab {
   title: string;
   rowCount: number;
   /** Rows from row 1, cells from column A. */
-  cells: (StandInCell | undefined)[][];
+  cells: (TypedCell | undefined)[][];
   table?: { tableId: string; name: string; range: Range };
+  conditionalFormats?: object[];
 }
 
 /** Which request a failure is aimed at. */
@@ -45,9 +37,18 @@ export type StandInCall = 'sign-in' | 'read' | 'write';
 /**
  * How it fails: an HTTP status, a connection lost before the answer or in the middle of
  * it, no answer until it is cut off, or no answer even then. `slow` answers after so many
- * milliseconds.
+ * milliseconds, with `status` if given. `lands` is a write that Google applies after so many
+ * milliseconds, whatever became of the request: it is never answered, or at once with a lost
+ * connection or an HTTP status.
  */
-export type StandInFailure = number | 'lost' | 'lost-midway' | 'silent' | 'deaf' | { slow: number };
+export type StandInFailure =
+  | number
+  | 'lost'
+  | 'lost-midway'
+  | 'silent'
+  | 'deaf'
+  | { slow: number; status?: number }
+  | { lands: number; answer: 'never' | 'lost' | number };
 
 export interface SentRequest {
   call: StandInCall;
@@ -65,20 +66,6 @@ export interface StandIn {
   failNext(call: StandInCall, how: StandInFailure): void;
   /** Runs once, just before the next write is applied: another editor at work. */
   beforeWrite(act: () => void): void;
-}
-
-const SHEET_EPOCH = Date.parse('1899-12-30T00:00:00Z');
-
-/** A cell as Google would hold it: a real date as a serial number, `=…` as a formula. */
-export function cell(value: string | number | boolean | null): StandInCell | undefined {
-  if (value === null) return undefined;
-  if (typeof value === 'number') return { userEnteredValue: { numberValue: value } };
-  if (typeof value === 'boolean') return { userEnteredValue: { boolValue: value } };
-  if (value.startsWith('=')) return { userEnteredValue: { formulaValue: value } };
-  if (/^\d{4}-\d\d-\d\d$/.test(value)) {
-    return { userEnteredValue: { numberValue: (Date.parse(`${value}T00:00:00Z`) - SHEET_EPOCH) / 86_400_000 } };
-  }
-  return { userEnteredValue: { stringValue: value } };
 }
 
 const formulas = (row: number) => [
@@ -137,10 +124,10 @@ export function createStandIn(sessions: RawRow[] = [['2025-01-03', 4, 200]], tra
     return tab;
   };
 
-  function put(tab: StandInTab, row: number, column: number, given: StandInCell, fields: string): void {
+  function put(tab: StandInTab, row: number, column: number, given: TypedCell, fields: string): void {
     if (row >= tab.rowCount) throw new Error(`row ${row + 1} is past the end of ${tab.title}`);
     const next = { ...tab.cells[row]?.[column] };
-    for (const field of fields.split(',') as (keyof StandInCell)[]) {
+    for (const field of fields.split(',').map((path) => path.split('.')[0]) as (keyof TypedCell)[]) {
       if (given[field] === undefined) delete next[field];
       else next[field] = given[field] as never;
     }
@@ -162,7 +149,7 @@ export function createStandIn(sessions: RawRow[] = [['2025-01-03', 4, 200]], tra
         const last = tab.cells.findLastIndex((cells) => (cells ?? []).slice(0, 9).some((c) => c?.userEnteredValue));
         // Google puts a whole new row in the tab for each one the table has no room for.
         tab.rowCount += Math.max(0, last + 1 + r.rows.length - tab.table!.range.endRowIndex!);
-        (r.rows as { values: StandInCell[] }[]).forEach(({ values }, i) => {
+        (r.rows as { values: TypedCell[] }[]).forEach(({ values }, i) => {
           // As Google does (proved on the test copy): with no sheetId, the right table grows,
           // but the values land in the tab whose ID is 0.
           values.forEach((c, column) => put(tabOf(r.sheetId), last + 1 + i, column, c, r.fields));
@@ -171,7 +158,7 @@ export function createStandIn(sessions: RawRow[] = [['2025-01-03', 4, 200]], tra
         return;
       }
       case 'updateCells':
-        (r.rows as { values: StandInCell[] }[]).forEach(({ values }, i) =>
+        (r.rows as { values: TypedCell[] }[]).forEach(({ values }, i) =>
           values.forEach((c, j) =>
             put(tabOf(r.start.sheetId), (r.start.rowIndex ?? 0) + i, (r.start.columnIndex ?? 0) + j, c, r.fields),
           ),
@@ -216,7 +203,7 @@ export function createStandIn(sessions: RawRow[] = [['2025-01-03', 4, 200]], tra
     }
   }
 
-  const seen = (c: StandInCell | undefined) =>
+  const seen = (c: TypedCell | undefined) =>
     c?.userEnteredValue
       ? { ...c, effectiveValue: c.userEnteredValue.formulaValue ? { numberValue: 1 } : c.userEnteredValue }
       : (c ?? {});
@@ -236,6 +223,7 @@ export function createStandIn(sessions: RawRow[] = [['2025-01-03', 4, 200]], tra
         {
           properties: { sheetId: tab.sheetId, title: tab.title, gridProperties: { rowCount: tab.rowCount } },
           ...(tab.table ? { tables: [tab.table] } : {}),
+          ...(tab.conditionalFormats ? { conditionalFormats: tab.conditionalFormats } : {}),
           data: parts.map(({ from, to, first, last }) => ({
             ...(from > 0 ? { startColumn: from } : {}),
             rowData: Array.from(tab.cells.slice(first - 1, last), (cells) => ({
@@ -280,11 +268,13 @@ export function createStandIn(sessions: RawRow[] = [['2025-01-03', 4, 200]], tra
       signal?.throwIfAborted();
       standIn.sent.push({ call, url, body });
       const at = failures.findIndex((f) => f.call === call);
-      const how = at < 0 ? undefined : failures.splice(at, 1)[0]!.how;
-      if (typeof how === 'number') {
-        // As Google's refusals do, it quotes what must never reach the player.
-        return answer(how, { error: { code: how, message: `${ACCOUNT} may not open ${SHEET_ID}` } });
-      }
+      const planned = at < 0 ? undefined : failures.splice(at, 1)[0]!.how;
+      const lands = typeof planned === 'object' && 'lands' in planned;
+      if (lands) setTimeout(() => respond(call, url, body), planned.lands);
+      const how = lands ? (planned.answer === 'never' ? 'deaf' : planned.answer) : planned;
+      // As Google's refusals do, it quotes what must never reach the player.
+      const refusal = (status: number) => answer(status, { error: { code: status, message: `${ACCOUNT} may not open ${SHEET_ID}` } });
+      if (typeof how === 'number') return refusal(how);
       if (how === 'lost') throw new TypeError('fetch failed');
       if (how === 'lost-midway') {
         return new Response(
@@ -301,6 +291,7 @@ export function createStandIn(sessions: RawRow[] = [['2025-01-03', 4, 200]], tra
           if (typeof how === 'object') setTimeout(resolve, how.slow);
           if (how !== 'deaf') signal?.addEventListener('abort', () => reject(signal.reason));
         });
+        if (typeof how === 'object' && how.status !== undefined) return refusal(how.status);
       }
       return respond(call, url, body);
     },

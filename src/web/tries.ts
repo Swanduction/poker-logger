@@ -1,7 +1,8 @@
 // Every try to save that isn't known to have ended well, for the whole page and for every
 // page the app is open in. It is the one source of truth on what may be in the sheet: forms
-// and notices ask here, and keep no word of it themselves. It lives in the phone's storage, so
-// a try outlives its form and the page.
+// and notices ask here, and keep no word of it themselves, but for what a form's own failed save
+// was told (`inDoubt` in draft.ts). It lives in the phone's storage, so a try outlives its form
+// and the page.
 //
 // An add's try is the Unsaved Entry, kept until it is saved or discarded. An edit's try is
 // only a word about it: it can't be sent from here, because sent later it could overwrite a
@@ -9,26 +10,33 @@
 //
 // Every change is one transaction on the storage, which other pages wait for. A page holds a
 // lock while its request is on the way. The browser drops the lock with the page, so a try
-// marked as sending whose lock is free lost its answer, and may be in the sheet.
+// marked as sending whose lock is free lost its answer, and may be in the sheet. A page that the
+// phone has frozen keeps its lock: other pages say "Still saving" of its try until it runs again
+// or is closed.
 import { Injectable, signal } from '@angular/core';
-import { checkSession, checkTransfer } from '../entries/index.ts';
+import { isForMadeUp } from '../entries/index.ts';
 import { answerTo, inStore } from './database.ts';
-import { isTyped, sameEntry, type Entry, type FormFault, type Typed } from './draft.ts';
+import { isTyped, type FormFault, type Typed } from './draft.ts';
+import { KINDS, sameEntry, type Entry } from './entry-kinds.ts';
 
 /** One entry sent to be added, or to be written to a row. */
 export interface Sent {
   entry: Entry;
   /** The row an edit is for, or null for an add. */
   row: number | null;
-  /** Whether it is for made-up data rather than the player's own sheet. The server refuses it at the other. */
-  madeUp: boolean;
+  /**
+   * Whether it is for made-up data rather than the player's own sheet. The server refuses it at
+   * the other. Null when it was saved before this phone knew which the app shows: it is sent
+   * without a word of it, which reaches made-up data only, until the player says.
+   */
+  madeUp: boolean | null;
 }
 
 /** Values, and which sheet they are for: a try at one says nothing about the other. */
 type Values = Pick<Sent, 'entry' | 'madeUp'>;
 
 /** An answer that left the entry unsaved. */
-export type Unsaved =
+export type NotSaved =
   /** `unknown`: it may have been saved all the same. */
   | { kind: 'failed'; message: string; unknown: boolean }
   | { kind: 'invalid'; faults: FormFault[] }
@@ -46,7 +54,7 @@ export interface Try extends Sent {
   /** Whether it may be in the sheet: an answer was lost, and nothing has settled it since. */
   unknown: boolean;
   /** What the last answer said, or null when there was none. */
-  last: Unsaved | null;
+  last: NotSaved | null;
   /** New with every change, so that a try can be told from what it was. */
   mark: string;
 }
@@ -71,7 +79,7 @@ export interface Begun {
 }
 
 /** How an answer leaves a try. `changed`: an edit's row held something else, so nothing was written. */
-export type Answer = Unsaved | { kind: 'saved' } | { kind: 'changed' };
+export type Answer = NotSaved | { kind: 'saved' } | { kind: 'changed' };
 
 /** What the page may say of a try that isn't known to be saved. */
 export type Verdict = 'unsaved' | 'in doubt' | 'overshadowed' | 'sending';
@@ -86,17 +94,21 @@ export const VERDICTS: Record<Verdict, string> = {
   sending: 'Still saving',
 };
 
+/** What the player is told besides, of a try that is `overshadowed`. */
+export const OVERSHADOWED = 'Another try with the same values may be in your sheet.';
+
 /** Something kept that can't be read as a try, as text. */
 export interface Damaged {
   key: IDBValidKey;
   text: string;
 }
 
-const sameValues = (a: Values, b: Values): boolean => a.madeUp === b.madeUp && sameEntry(a.entry, b.entry);
+const sameValues = (a: Values, b: Values): boolean =>
+  isForMadeUp(a.madeUp) === isForMadeUp(b.madeUp) && sameEntry(a.entry, b.entry);
 const sameTry = (a: Sent, b: Sent): boolean => a.row === b.row && sameValues(a, b);
 
 const lockOf = (id: string) => `poker-logger: saving ${id}`;
-const NOT_THERE: Unsaved = { kind: 'failed', unknown: false, message: 'Your sheet was searched since, and did not have it.' };
+const NOT_THERE: NotSaved = { kind: 'failed', unknown: false, message: 'Your sheet was searched since, and did not have it.' };
 
 /** Gives the tries as they should be, and something to tell the caller. */
 type Change<R> = (all: readonly Try[]) => { next: Try[]; result: R };
@@ -369,8 +381,8 @@ export class Tries {
   #read([keys, values]: [IDBValidKey[], unknown[]]): void {
     const damaged: Damaged[] = [];
     this.#stored = values.flatMap((value, i) => {
-      // One that doesn't say which sheet it is for never goes to the player's own.
-      if (isTry(value) && value.id === keys[i]) return [{ ...value, madeUp: value.madeUp !== false }];
+      // One from an older app may not say which sheet it is for. The player isn't asked: it counts as made-up.
+      if (isTry(value) && value.id === keys[i]) return [{ ...value, madeUp: value.madeUp === null ? null : isForMadeUp(value.madeUp) }];
       damaged.push({ key: keys[i]!, text: textOf(value) });
       return [];
     });
@@ -418,7 +430,7 @@ function isTry(value: unknown): value is Try {
     isEntry(entry) &&
     (row === null || Number.isInteger(row)) &&
     (typed === null || isTyped(typed)) &&
-    (last === null || isUnsaved(last))
+    (last === null || isNotSaved(last))
   );
 }
 
@@ -427,11 +439,10 @@ const LAST_DATE = '9999-12-31';
 
 function isEntry(value: unknown): value is Entry {
   if (!isObject(value) || !isObject(value.value)) return false;
-  if (value.kind === 'session') return checkSession(value.value, LAST_DATE).ok;
-  return value.kind === 'transfer' && checkTransfer(value.value, LAST_DATE).ok;
+  return (value.kind === 'session' || value.kind === 'transfer') && KINDS[value.kind].check(value.value, LAST_DATE).ok;
 }
 
-function isUnsaved(value: unknown): value is Unsaved {
+function isNotSaved(value: unknown): value is NotSaved {
   if (!isObject(value)) return false;
   const { kind, message, unknown, faults, matches } = value;
   if (kind === 'failed') return typeof message === 'string' && typeof unknown === 'boolean';

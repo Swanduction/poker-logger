@@ -4,10 +4,12 @@
 // Who is asking comes from the header Tailscale Serve sets. That is safe to trust only
 // because the server listens on 127.0.0.1 alone
 // (docs/adr/0002-hosted-on-the-players-pc-through-tailscale.md).
+import type { RequestListener } from 'node:http';
 import type { Context, MiddlewareHandler } from 'hono';
 
 /** The header Tailscale Serve puts the signed-in account in, replacing any a client sent. */
 const LOGIN_HEADER = 'tailscale-user-login';
+const REFUSED = 'Access refused: this app is open only to its owner’s Tailscale account.';
 
 export interface Access {
   /** The one account let in, exactly as Tailscale names it. */
@@ -19,13 +21,16 @@ export interface Access {
   devLogin?: boolean;
 }
 
-/** Lets through only the allowed account. */
-export function requireLogin({ login, devLogin = false }: Access): MiddlewareHandler {
-  return async (c, next) => {
-    const asking = c.req.header(LOGIN_HEADER);
+/**
+ * Lets through only the allowed account. It stands before Hono, which answers a request it
+ * can't read, such as one with a Host that makes no sense, before any middleware sees it.
+ */
+export function requireLogin({ login, devLogin = false }: Access, next: RequestListener): RequestListener {
+  return (req, res) => {
+    const asking = req.headers[LOGIN_HEADER];
     const allowed = asking === undefined ? devLogin : asking !== '' && asking === login;
-    if (!allowed) return refuseAccess(c);
-    await next();
+    if (allowed) next(req, res);
+    else res.writeHead(403, { 'content-type': 'text/plain; charset=UTF-8' }).end(REFUSED);
   };
 }
 
@@ -41,9 +46,9 @@ export const requireOwnOrigin: MiddlewareHandler = async (c, next) => {
   await next();
 };
 
-/** The answer to anyone but the player. */
+/** The answer to anyone but the player, for a test to give. */
 export function refuseAccess(c: Context): Response {
-  return c.text('Access refused: this app is open only to its owner’s Tailscale account.', 403);
+  return c.text(REFUSED, 403);
 }
 
 function isOwnOrigin(origin: string | undefined, host: string | undefined): boolean {

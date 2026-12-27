@@ -1,5 +1,7 @@
 // Set up before every fast test file: a connection to any host by name, other than
 // localhost, fails. So no test can call Google, or anything else outside, by mistake.
+//
+// It doesn't cover an address given as numbers (127.0.0.1 is one), or a process that a test starts.
 import { Socket } from 'node:net';
 
 const connect = Socket.prototype.connect;

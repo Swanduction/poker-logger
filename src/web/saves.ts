@@ -10,17 +10,17 @@
 //
 // What may be in the sheet though no answer says so is kept in Tries, never here.
 import { effect, inject, Injectable, signal } from '@angular/core';
-import type { AddOutcome, EditOutcome, InRow, Session, Transfer } from '../sheet/index.ts';
-import { api, ApiError } from './api.ts';
-import { Draft, sameEntry, type DraftState, type Entry, type EntryKind, type RowEntry } from './draft.ts';
+import { ApiError } from './api.ts';
+import { Draft, type DraftState } from './draft.ts';
+import { entryOf, KINDS, sameEntry, type Entry, type EntryKind, type RowEntry } from './entry-kinds.ts';
 import { todayOnPhone } from './periods.ts';
 import { Results } from './results.ts';
-import { Tries, type Begun, type Sending, type Sent, type Try, type Unsaved } from './tries.ts';
+import { Tries, type Begun, type Sending, type Sent, type Try, type NotSaved } from './tries.ts';
 
 type Changed = Extract<DraftState, { kind: 'changed' }>;
 
 /** How a save ended. `not-noted`: the phone couldn't store that it was starting, so nothing was sent. */
-type Outcome = { kind: 'saved' } | Changed | Unsaved | { kind: 'not-noted' };
+type Outcome = { kind: 'saved' } | Changed | NotSaved | { kind: 'not-noted' };
 
 /** How a save ended, and what Tries then had on it. */
 interface Ended {
@@ -41,8 +41,8 @@ const FORM_ADDRESS = /^#(?:add-(session|transfer)|edit-(session|transfer)-(\d+)|
 export function viewBehind(address: string): 'figures' | 'sessions' | 'transfers' | null {
   const [form, adding, editing] = FORM_ADDRESS.exec(address) ?? [];
   if (form === undefined) return null;
-  const kind = adding ?? editing;
-  return kind === undefined ? 'figures' : kind === 'session' ? 'sessions' : 'transfers';
+  const kind = (adding ?? editing) as EntryKind | undefined;
+  return kind === undefined ? 'figures' : KINDS[kind].list;
 }
 
 @Injectable({ providedIn: 'root' })
@@ -130,17 +130,22 @@ export class Saves {
     const typed = editing === null ? draft.typed() : null;
     draft.state.set({ kind: 'saving', entry });
     // With nothing loaded yet, it is for the sheet this phone last showed, if any.
-    const madeUp = (draft.madeUp ??= (await this.#results.wasMadeUp()) ?? true);
+    const madeUp = (draft.madeUp ??= await this.#results.wasMadeUp());
     const ended = await this.#send({ id, entry, row: editing?.value.row ?? null, madeUp, typed, seen, addAnyway }, editing, () => {
       if (editing === null) draft.seen = entry;
     });
     this.#endOf(draft, entry, ended);
   }
 
-  /** Sends an Unsaved Entry again. `addAnyway` is the player's answer when it is asked about rows that match. */
-  async retry(entry: Try, { addAnyway = false } = {}): Promise<void> {
+  /**
+   * Sends an Unsaved Entry again. `addAnyway` is the player's answer when it is asked about rows
+   * that match; `forShown`, when it is asked whether an entry that doesn't say is for the sheet
+   * the app shows now.
+   */
+  async retry(entry: Try, { addAnyway = false, forShown = false } = {}): Promise<void> {
     if (this.underWay(entry.id)) return; // a double tap
-    const ended = await this.#send({ ...entry, seen: entry.entry, addAnyway }, null);
+    const madeUp = entry.madeUp ?? (forShown ? this.#results.madeUp() : null);
+    const ended = await this.#send({ ...entry, madeUp, seen: entry.entry, addAnyway }, null);
     if (ended?.outcome.kind === 'not-noted') this.#notice({ ...entry, outcome: ended.outcome });
   }
 
@@ -161,8 +166,9 @@ export class Saves {
 
   /**
    * Stores a try, sends it and notes its answer, holding its lock throughout. Null when the
-   * entry isn't as the player saw it any more, so that nothing was sent. Never rejects: a
-   * phone that refuses the lock or the storage is an outcome too, with nothing sent.
+   * entry isn't as the player saw it any more, so that nothing was sent. A phone that refuses
+   * the lock or the storage is an outcome too, with nothing sent. Rejects only at a fault of
+   * the page's own.
    */
   async #send(what: Sending, editing: RowEntry | null, begun = () => {}): Promise<Ended | null> {
     const { id, entry, row, madeUp } = what;
@@ -220,14 +226,14 @@ export class Saves {
         return;
       case 'not-noted':
         draft.state.set({ kind: 'failed', entry, message: NOT_NOTED, inDoubt: false });
-        if (!onScreen) this.#notice({ entry, row: draft.editing?.value.row ?? null, madeUp: draft.madeUp !== false, outcome });
+        if (!onScreen) this.#notice({ entry, row: draft.editing?.value.row ?? null, madeUp: draft.madeUp, outcome });
         return;
       case 'matching':
         draft.state.set(outcome);
         return;
       case 'changed':
         draft.state.set(outcome);
-        if (!onScreen) this.#notice({ entry, row: draft.editing!.value.row, madeUp: draft.madeUp !== false, outcome });
+        if (!onScreen) this.#notice({ entry, row: draft.editing!.value.row, madeUp: draft.madeUp, outcome });
         return;
       case 'invalid':
       case 'failed':
@@ -259,49 +265,38 @@ export class Saves {
     }
     const loaded = this.#results.lists()?.answer;
     if (editing === undefined || loaded === undefined) return null;
-    const inRow = (rows: InRow<Session | Transfer>[]) => rows.find((r) => r.row === Number(row));
-    const value = inRow(editing === 'session' ? loaded.sessions : loaded.transfers);
+    const kind = editing as EntryKind;
+    const value = KINDS[kind].rows(loaded).find((r) => r.row === Number(row));
     return value === undefined
       ? null
-      : new Draft(address, editing as EntryKind, { editing: { kind: editing, value } as RowEntry, madeUp: loaded.madeUp });
+      : new Draft(address, kind, { editing: { kind, value } as RowEntry, madeUp: loaded.madeUp });
   }
 }
 
 export const NOT_NOTED =
   'This phone could not note that a save was starting, so nothing was sent. The browser may be blocking this site from keeping data: allow that, then save again.';
 
-const answerFor = async ({ entry, madeUp }: Sent, addAnyway: boolean, editing: RowEntry | null) =>
-  editing === null
-    ? added(entry.kind, await sendAdd(entry, { addAnyway, madeUp }))
-    : edited(entry, await sendEdit(editing, entry, madeUp));
-
-const sendAdd = (entry: Entry, how: { addAnyway: boolean; madeUp: boolean }): Promise<AddOutcome<Session | Transfer>> =>
-  entry.kind === 'session'
-    ? api.addSession({ ...entry.value, ...how })
-    : api.addTransfer({ ...entry.value, ...how });
-
-function sendEdit(editing: RowEntry, to: Entry, madeUp: boolean): Promise<EditOutcome<Session | Transfer>> {
+async function answerFor({ entry, madeUp: known }: Sent, addAnyway: boolean, editing: RowEntry | null): Promise<{ kind: 'saved' } | NotSaved | Changed> {
+  const { add, edit } = KINDS[entry.kind];
+  const madeUp = known ?? undefined;
+  if (editing === null) {
+    const outcome = await add({ ...entry.value, addAnyway, madeUp });
+    return outcome.kind === 'added'
+      ? { kind: 'saved' }
+      : { kind: 'matching', matches: outcome.matches.map((value) => entryOf(entry.kind, value)) };
+  }
   const { row, ...expected } = editing.value;
-  return to.kind === 'session'
-    ? api.editSession(row, { expected: expected as Session, to: to.value, madeUp })
-    : api.editTransfer(row, { expected: expected as Transfer, to: to.value, madeUp });
+  const outcome = await edit(row, { expected, to: entry.value, madeUp });
+  return outcome.kind === 'edited'
+    ? { kind: 'saved' }
+    : { kind: 'changed', entry, now: outcome.now === null ? null : entryOf(entry.kind, outcome.now) };
 }
-
-const added = (kind: EntryKind, outcome: AddOutcome<Session | Transfer>): { kind: 'saved' } | Unsaved =>
-  outcome.kind === 'added'
-    ? { kind: 'saved' }
-    : { kind: 'matching', matches: outcome.matches.map((value) => ({ kind, value }) as Entry) };
-
-const edited = (entry: Entry, outcome: EditOutcome<Session | Transfer>): { kind: 'saved' } | Changed =>
-  outcome.kind === 'edited'
-    ? { kind: 'saved' }
-    : { kind: 'changed', entry, now: outcome.now === null ? null : ({ kind: entry.kind, value: outcome.now } as Entry) };
 
 /**
  * A refusal, a sheet that says it wrote nothing, or a request that never left, is certain.
  * Anything else, no answer included, may have come after the write.
  */
-function failure(err: unknown): Unsaved {
+function failure(err: unknown): NotSaved {
   if (!(err instanceof ApiError)) return { kind: 'failed', unknown: true, message: 'Something went wrong in the app.' };
   if (err.faults.length > 0) return { kind: 'invalid', faults: err.faults };
   const refused = err.status !== null && err.status >= 400 && err.status < 500;

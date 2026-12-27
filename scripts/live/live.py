@@ -1,5 +1,6 @@
-"""What scripts/live/install and scripts/live/update share: where the live copy is,
-running one step with a time limit, and talking to git and the service manager.
+"""What scripts/live/install and scripts/live/update stand on: where the live copy is,
+running one step with a time limit, talking to git and the service manager, and the links
+to releases, which only update uses.
 
 Where the live copy is comes from four variables, for a throwaway copy beside the
 player's (a test, an agent's own run). Set all four or none: one left out would point at
@@ -19,9 +20,11 @@ import ctypes
 import fcntl
 import os
 import re
+import select
 import shutil
 import signal
 import subprocess
+import sys
 import time
 
 PLACE = {
@@ -64,7 +67,11 @@ def say(message):
     try:
         print(message, flush=True)
     except OSError:
-        pass
+        # Whoever read the output has gone. Without this, Python would fail on what is
+        # still unprinted as it exits, and turn a success into exit 120.
+        nowhere = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(nowhere, sys.stdout.fileno())
+        os.close(nowhere)
 
 
 def limit(name):
@@ -104,7 +111,8 @@ class Live:
         self.unit = plain_path(os.path.join(config, "systemd", "user", f"{service}.service"))
 
     def lock(self):
-        """Keeps a second install or update out until this process ends, however it ends."""
+        """Keeps a second install or update out until this process has ended, however it
+        ends, and the step it was running too (run_step)."""
         self.lock_file = open(os.path.join(self.dir, "lock"), "w", encoding="utf-8")
         try:
             fcntl.flock(self.lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -163,28 +171,67 @@ def quick(*command):
 
 def run_step(name, command, seconds, cwd):
     """Runs one long step, its output shown. When this returns or raises, nothing the step
-    started is running. Raises Failed when it fails or takes longer than `seconds`."""
+    started is running. Raises Failed when it fails or takes longer than `seconds`.
+
+    A keeper process stands between this one and the step. When this one is killed
+    outright, the keeper ends the step; until then it holds the lock, so that the next
+    update can't meet what is left of this one."""
     check_interrupted()
     say(f"==> {name}")
-    # Orphans of the step become this process's children, so none can slip out of sight.
-    if ctypes.CDLL(None, use_errno=True).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0):
-        raise Failed(f"prctl failed: {os.strerror(ctypes.get_errno())}")
+    adopt_orphans()
     deadline = time.monotonic() + seconds
+    parent_gone, held_open = os.pipe()
+    keeper = os.fork()
+    if keeper == 0:
+        os.close(held_open)
+        keep(name, command, cwd, parent_gone)
+    os.close(parent_gone)
     try:
-        child = subprocess.Popen(command, cwd=cwd, stdin=subprocess.DEVNULL,
-                                 start_new_session=True)
-    except OSError as err:
-        raise Failed(f"{name} failed: {err}") from None
-    try:
-        while child.poll() is None:
+        while True:
+            ended, status = os.waitpid(keeper, os.WNOHANG)
+            if ended:
+                break
             check_interrupted()
             if time.monotonic() > deadline:
                 raise Failed(f"{name} took longer than {seconds:g} seconds, so it was stopped.")
             time.sleep(0.05)
     finally:
         end_descendants()
-    if child.returncode:
-        raise Failed(f"{name} failed (exit {child.returncode}).")
+        os.close(held_open)
+    if status:
+        raise Failed(f"{name} failed (exit {os.waitstatus_to_exitcode(status)}).")
+
+
+def keep(name, command, cwd, parent_gone):
+    """The keeper: runs the step and exits as it did, never returning. `parent_gone` is a
+    pipe that ends when the process that started it does."""
+    code = 1
+    try:
+        os.setsid()  # Ctrl-C is for the parent, which then ends this
+        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            if signal.getsignal(number) != signal.SIG_IGN:
+                signal.signal(number, signal.SIG_DFL)
+        adopt_orphans()
+        child = subprocess.Popen(command, cwd=cwd, stdin=subprocess.DEVNULL,
+                                 start_new_session=True)
+        while child.poll() is None:
+            if select.select([parent_gone], [], [], 0.05)[0]:
+                break
+        code = 1 if child.returncode is None else child.returncode
+        if code < 0:
+            code = 128 - code  # ended by a signal, said as a shell does
+        end_descendants()
+    except (OSError, Failed) as err:
+        say(f"{name}: {err}")
+    finally:
+        os._exit(code)
+
+
+def adopt_orphans():
+    """Makes orphans among this process's descendants its children, so that none can slip
+    out of sight."""
+    if ctypes.CDLL(None, use_errno=True).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0):
+        raise Failed(f"prctl failed: {os.strerror(ctypes.get_errno())}")
 
 
 def descendants():

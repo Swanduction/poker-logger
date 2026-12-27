@@ -1,13 +1,15 @@
 // src/server/main.ts as a process: its settings, what it refuses to start with, and how
 // it stops.
+import { once } from 'node:events';
+import { readFileSync } from 'node:fs';
+import { createConnection } from 'node:net';
 import { describe, expect, it } from 'vitest';
 import type { ResultsAnswer } from '../src/server/answers.ts';
 import { startServer } from '../src/server/server.ts';
 import { createFakeSheet } from '../src/sheet/fake.ts';
-import { startTestServer } from './harness.ts';
-import { runMain } from './main-process.ts';
+import { LOGIN, startTestServer } from './harness.ts';
+import { connects, runMain } from './main-process.ts';
 
-const LOGIN = 'player@example.com';
 /** Settings the server starts with, on a free port. */
 const settings = { POKER_LOGGER_PORT: '0', POKER_LOGGER_LOGIN: LOGIN };
 
@@ -82,8 +84,25 @@ describe('Refusing to start', () => {
     expect(await refusal({ ...google, POKER_LOGGER_SHEET_ID: 'made-up-id' })).toContain('needs POKER_LOGGER_GOOGLE_KEY_FILE');
   });
 
+  it.each(['~/.config/poker-logger/live-key.json', 'live-key.json', './live-key.json'])(
+    'when POKER_LOGGER_GOOGLE_KEY_FILE is %s, which no part of the app would find',
+    async (keyFile) => {
+      const google = { POKER_LOGGER_SHEET: 'google', POKER_LOGGER_SHEET_ID: 'made-up-id', POKER_LOGGER_GOOGLE_KEY_FILE: keyFile };
+      const output = await refusal({ ...settings, ...google });
+      expect(output).toContain("POKER_LOGGER_GOOGLE_KEY_FILE must be the key file's whole path, starting with /");
+      expect(output).not.toContain('made-up-id');
+    },
+  );
+
   it.each(['abc', '-1', '65536', '43.5'])('when POKER_LOGGER_PORT is %s, not a port', async (port) => {
     expect(await refusal({ ...settings, POKER_LOGGER_PORT: port })).toContain('POKER_LOGGER_PORT');
+  });
+
+  // Ports from here up are open to anyone.
+  const open = Number(readFileSync('/proc/sys/net/ipv4/ip_unprivileged_port_start', 'utf8'));
+  it.runIf(open > 81 && process.getuid!() !== 0)('when this account may not open the port', async () => {
+    const output = await refusal({ ...settings, POKER_LOGGER_PORT: '81' });
+    expect(output).toContain('may not open port 81. Set POKER_LOGGER_PORT');
   });
 
   it('when another program has the port', async () => {
@@ -94,6 +113,22 @@ describe('Refusing to start', () => {
 });
 
 describe('Stopping', () => {
+  it('exits 0 though a second Ctrl+C comes while it waits for a request to finish', { timeout: 15_000 }, async () => {
+    const main = runMain(settings);
+    const { hostname, port } = new URL(await main.url);
+    const halfSent = createConnection(Number(port), hostname);
+    await once(halfSent, 'connect');
+    await new Promise((resolve) => halfSent.write('POST /api/sessions HTTP/1.1\r\n', resolve));
+    const dropped = once(halfSent, 'close');
+
+    main.kill('SIGINT');
+    await expect.poll(() => connects(hostname, Number(port))).toBe(false); // it is closing
+    main.kill('SIGINT');
+
+    expect((await main.exit).code).toBe(0);
+    await dropped;
+  });
+
   it.each(['SIGINT', 'SIGTERM'] as const)('exits 0 on %s and stops answering', async (signal) => {
     const main = runMain(settings);
     const url = await main.url;

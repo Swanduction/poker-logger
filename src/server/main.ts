@@ -5,6 +5,7 @@
 //
 // Its one argument, --live, is how the live service starts it (scripts/live/install). It
 // is an argument so that nothing in the live settings file can turn it off.
+import { isAbsolute } from 'node:path';
 import { createFakeSheet } from '../sheet/fake.ts';
 import { createGoogleSheet } from '../sheet/google.ts';
 import type { ResultsSheet } from '../sheet/index.ts';
@@ -18,6 +19,7 @@ const DEFAULT_PORT = 4300;
 class CannotStart extends Error {}
 
 type Environment = Record<string, string | undefined>;
+type SheetKind = 'fake' | 'google';
 
 /** A setting's value, or undefined when it is unset or blank. */
 const setting = (env: Environment, name: string): string | undefined => env[name]?.trim() || undefined;
@@ -33,7 +35,7 @@ function readPort(env: Environment): number {
 }
 
 /** POKER_LOGGER_SHEET: which sheet to use. */
-function readSheetKind(env: Environment): 'fake' | 'google' {
+function readSheetKind(env: Environment): SheetKind {
   const kind = setting(env, 'POKER_LOGGER_SHEET') ?? 'fake';
   if (kind !== 'fake' && kind !== 'google') {
     throw new CannotStart(`POKER_LOGGER_SHEET is ${kind}; it can be fake or google.`);
@@ -53,7 +55,7 @@ function readLive(args: string[]): boolean {
  * lets a browser on this PC in with no login, for made-up data only and never in the live
  * app.
  */
-function readAccess(env: Environment, sheetKind: 'fake' | 'google', live: boolean): Access {
+function readAccess(env: Environment, sheetKind: SheetKind, live: boolean): Access {
   const login = setting(env, 'POKER_LOGGER_LOGIN');
   const devLogin = setting(env, 'POKER_LOGGER_DEV_LOGIN') ?? '0';
   if (devLogin !== '0' && devLogin !== '1') {
@@ -77,7 +79,8 @@ function readAccess(env: Environment, sheetKind: 'fake' | 'google', live: boolea
 
 /**
  * POKER_LOGGER_SHEET_ID and POKER_LOGGER_GOOGLE_KEY_FILE: the Google sheet, and the key of
- * the service account it is shared with. Whether they work shows when the page first reads
+ * the service account it is shared with. The key's path must be absolute: neither systemd nor
+ * this app reads a `~`. Whether they work shows when the page first reads
  * the sheet, so that a moment without internet doesn't stop the app from starting.
  */
 function readGoogleSettings(env: Environment): { sheetId: string; keyFile: string } {
@@ -93,10 +96,15 @@ function readGoogleSettings(env: Environment): { sheetId: string; keyFile: strin
       "POKER_LOGGER_SHEET=google needs POKER_LOGGER_GOOGLE_KEY_FILE, the path of the service account's JSON key.",
     );
   }
+  if (!isAbsolute(keyFile)) {
+    throw new CannotStart(
+      "POKER_LOGGER_GOOGLE_KEY_FILE must be the key file's whole path, starting with /. A ~ for your home folder doesn't work here.",
+    );
+  }
   return { sheetId, keyFile };
 }
 
-function openSheet(kind: 'fake' | 'google', env: Environment): ResultsSheet {
+function openSheet(kind: SheetKind, env: Environment): ResultsSheet {
   switch (kind) {
     case 'fake':
       return createFakeSheet(MADE_UP);
@@ -114,30 +122,43 @@ async function start(env: Environment, args: string[]): Promise<RunningServer> {
   try {
     return await startServer({ sheet, access, port });
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'EADDRINUSE') throw err;
-    throw new CannotStart(
-      `port ${port} is taken (is poker-logger already running?). Set POKER_LOGGER_PORT to use another.`,
-    );
+    switch ((err as NodeJS.ErrnoException).code) {
+      case 'EADDRINUSE':
+        throw new CannotStart(
+          `port ${port} is taken (is poker-logger already running?). Set POKER_LOGGER_PORT to use another.`,
+        );
+      case 'EACCES':
+        throw new CannotStart(`this account may not open port ${port}. Set POKER_LOGGER_PORT to one from 1024 up.`);
+      default:
+        throw err;
+    }
   }
 }
 
-const server = await start(process.env, process.argv.slice(2)).catch((err: unknown) => {
-  if (!(err instanceof CannotStart)) throw err;
-  console.error(`poker-logger: ${err.message}`);
-  process.exit(1);
-});
+const starting = start(process.env, process.argv.slice(2));
 
-for (const signal of ['SIGINT', 'SIGTERM'] as const) {
-  process.once(signal, () => {
-    server.close().then(
+let stopping = false;
+/** Closes the server, once it has started, and ends the app. A second signal meanwhile changes nothing. */
+function stop(): void {
+  if (stopping) return;
+  stopping = true;
+  starting
+    .then((server) => server.close())
+    .then(
       () => process.exit(0),
       (err: unknown) => {
         console.error('poker-logger: stopping failed:', err);
         process.exit(1);
       },
     );
-  });
 }
+// Before the wait for the server, so that a signal during that is taken too. One that comes
+// sooner still, while Node loads the app, ends it at once: there is nothing to close yet.
+for (const signal of ['SIGINT', 'SIGTERM'] as const) process.on(signal, stop);
 
-// Last, so that whoever waits for this line can stop the app cleanly from then on.
+const server = await starting.catch((err: unknown) => {
+  if (!(err instanceof CannotStart)) throw err;
+  console.error(`poker-logger: ${err.message}`);
+  process.exit(1);
+});
 console.log(`poker-logger: Listening on ${server.url}`);
