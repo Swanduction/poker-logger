@@ -1,0 +1,95 @@
+name: publish
+
+# Publish one commit of this repository to the app's address on GitHub Pages. Started by
+# hand, from main, with the branch or commit to publish:
+#
+#   gh workflow run publish.yml --ref main -f commit=<branch or commit>
+#
+# scripts/publishable-commit, as it is on main, decides whether the commit may be
+# published, and names it by its full SHA; from there on only that SHA is used. `build`
+# runs the project's code and can only read; `publish` can write to Pages and runs none
+# of it (Workflows that write, docs/agents/git-workflow.md).
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: The branch or commit to publish. Its check must have passed.
+        type: string
+        required: true
+
+permissions: {}
+
+# One at a time: a later run waits for the earlier one, and then publishes.
+concurrency:
+  group: publish
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  build:
+    name: check and build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read # the commit's check runs
+    outputs:
+      sha: ${{ steps.commit.outputs.sha }}
+    steps:
+      - if: github.ref != 'refs/heads/main'
+        run: |
+          echo "Not published. Start this workflow from main." | tee -a "$GITHUB_STEP_SUMMARY"
+          exit 1
+      # main, with every branch: what scripts/publishable-commit reads.
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: commit
+        env:
+          COMMIT: ${{ inputs.commit }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha=$(scripts/publishable-commit "$COMMIT")
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      # The project's code from here on, with no token in reach.
+      - env:
+          SHA: ${{ steps.commit.outputs.sha }}
+        run: git checkout --detach "$SHA"
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+      - run: pnpm install --frozen-lockfile
+      - env:
+          POKER_LOGGER_GOOGLE_CLIENT_ID: ${{ vars.POKER_LOGGER_GOOGLE_CLIENT_ID }}
+          POKER_LOGGER_GOOGLE_API_KEY: ${{ vars.POKER_LOGGER_GOOGLE_API_KEY }}
+          POKER_LOGGER_GOOGLE_PROJECT_NUMBER: ${{ vars.POKER_LOGGER_GOOGLE_PROJECT_NUMBER }}
+        run: pnpm build:live
+      - run: |
+          test -f dist/live/index.html || {
+            echo "Not published. The build left no dist/live/index.html." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: dist/live
+
+  publish:
+    name: publish
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      pages: write
+      id-token: write # Pages asks for proof of which workflow is publishing
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v5
+      - env:
+          SHA: ${{ needs.build.outputs.sha }}
+          URL: ${{ steps.deploy.outputs.page_url }}
+        run: echo "Published $SHA at $URL" >> "$GITHUB_STEP_SUMMARY"

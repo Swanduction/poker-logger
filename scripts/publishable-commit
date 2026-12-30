@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""Whether a commit may be published, for .github/workflows/publish.yml.
+
+    scripts/publishable-commit <branch or commit>
+
+Prints the full SHA of the commit and exits 0, or says why it is refused (on stderr, and
+in the run's summary on GitHub) and exits 1. In order, a commit is published only when:
+
+1. the input names it: a branch of `origin` as it was last fetched, or 7 or more digits
+   of its SHA. Never a tag or another ref;
+2. it is on a branch of `origin`. A commit that only a fork's pull request holds is on
+   none, though GitHub serves it from this repository too;
+3. the check.yml run on that exact SHA that was started last passed. Runs started from a
+   fork don't count;
+4. its package.json has a `build:live` script.
+
+It reads the workflow's runs, not the commit's check runs: `check` is check.yml's last
+job, and GitHub lists no check run for it until the jobs before it end, so a check still
+running would look like one that never ran.
+
+The clone needs the whole history of every branch (actions/checkout's `fetch-depth: 0`),
+and gh a token that may read Actions."""
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / ".claude" / "hooks"))
+import workflow  # noqa: E402
+
+ROOT = Path(__file__).resolve().parent.parent
+BRANCHES = "refs/remotes/origin/"
+
+
+class Refused(Exception):
+    """Why the commit is not published."""
+
+
+def git(*args):
+    """git's output, or None when it fails."""
+    code, out, _ = workflow.git(ROOT, *args)
+    return out.strip() if code == 0 else None
+
+
+def commit_named(given):
+    """The SHA of the commit the input names, on a branch of origin."""
+    sha = None
+    # git itself judges the name, so no `~1`, `..` or space gets past this.
+    if git("check-ref-format", BRANCHES + given) is not None:
+        sha = git("rev-parse", "--verify", "--quiet", f"{BRANCHES}{given}^{{commit}}")
+    if sha is None and re.fullmatch(r"[0-9a-fA-F]{7,40}", given):
+        sha = git("rev-parse", "--verify", "--quiet", f"{given}^{{commit}}")
+    if sha is None:
+        raise Refused(f"{json.dumps(given)} is no branch or commit of this repository. "
+                      "(A commit only in a fork's pull request is not one of its own.)")
+    if not git("for-each-ref", "--contains", sha, BRANCHES):
+        raise Refused(f"{sha} is on no branch of this repository.")
+    return sha
+
+
+def require_passed_check(sha):
+    """Refuse sha unless the check started on it last passed."""
+    try:
+        answer = workflow.gh_json(
+            ROOT, "api", "repos/{owner}/{repo}/actions/workflows/check.yml/runs"
+            f"?head_sha={sha}&per_page=100", timeout=workflow.gh_timeout(workflow.GH_READ))
+    except (workflow.GhFailed, workflow.GhTimeout, ValueError) as error:
+        raise Refused(f"GitHub did not say whether {sha} passed its check: {error}") from None
+    runs = [run for run in answer["workflow_runs"]
+            if (run["head_repository"] or {}).get("id") == run["repository"]["id"]]
+    if not runs:
+        raise Refused(f"The check never ran on {sha}.")
+    # A run started again keeps its id and its place in the list, not its start time.
+    last = max(runs, key=lambda run: (run["run_started_at"], run["id"]))
+    if last["status"] != "completed":
+        raise Refused(f"The check is still running on {sha}: {last['html_url']}")
+    if last["conclusion"] == "failure":
+        raise Refused(f"The check failed on {sha}: {last['html_url']}")
+    if last["conclusion"] != "success":
+        raise Refused(f"The check on {sha} did not pass, it ended as "
+                      f"{last['conclusion']}: {last['html_url']}")
+
+
+def require_live_build(sha):
+    """Refuse sha when it has no `build:live` script."""
+    try:
+        scripts = json.loads(git("show", f"{sha}:package.json") or "{}").get("scripts", {})
+    except ValueError:
+        scripts = {}
+    if "build:live" not in scripts:
+        raise Refused(f"{sha} has nothing to publish: its package.json has no "
+                      "`build:live` script.")
+
+
+def main():
+    if len(sys.argv) != 2:
+        print("usage: scripts/publishable-commit <branch or commit>", file=sys.stderr)
+        return 2
+    try:
+        sha = commit_named(sys.argv[1])
+        require_passed_check(sha)
+        require_live_build(sha)
+    except Refused as why:
+        print(f"Not published. {why}", file=sys.stderr)
+        summary = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary:
+            with open(summary, "a", encoding="utf-8") as f:
+                f.write(f"**Not published.** {why}\n")
+        return 1
+    print(sha)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
