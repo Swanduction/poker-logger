@@ -41,7 +41,7 @@ it('only the file that opens the sheet takes the source of tokens, and only pass
   expect(code[file!]).toMatch(/createGoogleSheet\(\{[^}]*\btokens: this\.#signIn\.tokens\b[^}]*\}\)/);
   expect(filesWith(/TokenSource|access_token|setOAuthToken/)).toEqual(['google-scripts.ts', 'sign-in.ts']);
   // Which has only the types of what Google's scripts take and give.
-  expect(stripTypeScriptTypes(code['google-scripts.ts']!, { mode: 'transform' })).not.toMatch(/access_token|setOAuthToken/);
+  expect(stripTypeScriptTypes(code['google-scripts.ts']!)).not.toMatch(/access_token|setOAuthToken/);
 });
 
 it('what sign-in.ts shows of itself says only whether there is a sign-in and which sheet is picked', () => {
