@@ -115,18 +115,26 @@ describe('Refusing to start', () => {
 describe('Stopping', () => {
   it('exits 0 though a second Ctrl+C comes while it waits for a request to finish', { timeout: 15_000 }, async () => {
     const main = runMain(settings);
-    const { hostname, port } = new URL(await main.url);
+    const { origin, host, hostname, port } = new URL(await main.url);
     const halfSent = createConnection(Number(port), hostname);
-    await once(halfSent, 'connect');
-    await new Promise((resolve) => halfSent.write('POST /api/sessions HTTP/1.1\r\n', resolve));
-    const dropped = once(halfSent, 'close');
+    // A connection dropped with bytes unread ends in a reset, not a plain close. Both are a drop.
+    const dropped = new Promise<string>((resolve) => {
+      halfSent.once('error', (err: NodeJS.ErrnoException) => resolve(err.code ?? err.message));
+      halfSent.once('close', () => resolve('closed'));
+    });
+    const headers = [`Host: ${host}`, `Origin: ${origin}`, `Tailscale-User-Login: ${LOGIN}`, 'Content-Length: 2', 'Expect: 100-continue'];
+    halfSent.write(`POST /api/sessions HTTP/1.1\r\n${headers.join('\r\n')}\r\n\r\n`); // and never its body
+    // The server has the request by now. Stopped sooner, it may drop the connection as idle, with nothing to wait for.
+    const answer = await Promise.race([once(halfSent, 'data').then(String), dropped]);
+    expect(answer).toBe('HTTP/1.1 100 Continue\r\n\r\n');
 
     main.kill('SIGINT');
     await expect.poll(() => connects(hostname, Number(port))).toBe(false); // it is closing
+    expect(halfSent.closed, 'the server still waits for the request').toBe(false);
     main.kill('SIGINT');
 
     expect((await main.exit).code).toBe(0);
-    await dropped;
+    expect(await dropped).toMatch(/^(closed|ECONNRESET)$/);
   });
 
   it.each(['SIGINT', 'SIGTERM'] as const)('exits 0 on %s and stops answering', async (signal) => {
