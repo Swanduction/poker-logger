@@ -1,0 +1,13 @@
+#!/bin/sh
+# runs: ticket-branch
+# Typecheck, lint and the fast tests, run on every commit.
+# Each runs even when an earlier one fails, and the step fails if any did. Add a
+# tool by adding a word to the list.
+# The test worker cap (4) is in vitest.config.ts.
+cd "$(dirname "$0")/../.." || exit 1
+status=0
+for script in typecheck lint test; do
+	echo "--> pnpm run $script"
+	pnpm run --silent "$script" || { echo "--> $script FAILED" >&2; status=1; }
+done
+exit $status

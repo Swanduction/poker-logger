@@ -1,0 +1,10 @@
+#!/bin/sh
+# The browser the browser tests (e2e/, run by scripts/check.d/ci/90-e2e) drive:
+# Playwright's headless Chromium, at the version @playwright/test pins. On CI it also
+# installs the system libraries Chromium needs (apt, through sudo); a dev machine has them.
+set -eu
+cd "$(dirname "$0")/../.."
+if [ -n "${CI:-}" ]; then
+	exec pnpm exec playwright install --with-deps --only-shell chromium
+fi
+exec pnpm exec playwright install --only-shell chromium

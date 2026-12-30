@@ -2,16 +2,24 @@
 
 ## Project
 
-<!-- Replace each line, then delete this comment. Keep this section short: it loads every turn. -->
-
-- **What**: <one sentence: what this project is and who it is for>
-- **Done looks like**: <what a finished change must achieve, in the user's terms>
-- **Layout**: <only what a name doesn't show: the module that owns a responsibility its name doesn't suggest, or why something lives where it does; one line each. Nothing to say: delete this line>
+- **What**: a private, phone-first web app where one player sees and logs their live poker results. The player's Google Sheet is the only database.
+- **Done looks like**: the player can do it on their phone in a few taps, the figures are right to the cent, and the sheet still works without the app.
+- **Layout**:
+  - `src/sheet/`: the only code that knows tabs, columns and Google. `index.ts` is its interface, `rows.ts` the rules for a readable row, of which the page and the server share the date check and the comparisons, `fake.ts` the in-memory sheet that development and tests use, `google.ts` the real one, `google-api.ts` Google's sign-in, time limits and failures.
+  - `src/entries/`: what makes a Session or Transfer one that can be saved. The page and the server both check with it; rows already in the sheet follow the looser `src/sheet/rows.ts`.
+  - `src/stats/`: every figure, pure. The page only formats them.
+  - `src/server/main.ts` is the only file that reads settings; `access.ts` decides who gets in; `answers.ts` holds the types the server and the page share; `writes.ts` does each save once, in turn, and never while an earlier one may still land.
+  - `src/web/saves.ts` owns the open form and every save under way, so a save outlives its form. Its `#sheetFor` is the one rule of which sheet an entry is sent for; `on-screen.ts` tells it what the player was looking at. `tries.ts` is the one source of truth on what may be in the sheet, kept on the phone and shared by every open page.
+  - `src/web/public/sw.js` opens the page without the PC; it never touches `/api`. `kept-figures.ts` keeps the last figures.
+  - `tests/sheet-contract.ts` runs against every sheet implementation. `tests/harness.ts` (API tests) and `e2e/serve.ts` (browser tests) start the real server on a fake sheet.
 
 ## Run
 
-- **Start**: n/a
-- **Smoke test**: n/a
+- **Start**: `POKER_LOGGER_DEV_LOGIN=1 pnpm start`, then open http://127.0.0.1:4300. It uses the fake sheet; `POKER_LOGGER_PORT` picks another port.
+- **Smoke test**: open the page at phone width. It shows "Made-up data", an all-time Profit of $3,005 and its graph. Tap Sessions: the list starts with Dec 12, 2026 and a Result of $655.
+- **Browser tests**: `pnpm e2e` (CI-only in `scripts/check`).
+- **Tests on the real Google**: `pnpm test:google`, when `src/sheet/` changes; never part of `scripts/check`. It writes to the player's test copy, named in `~/.config/poker-logger/test.env`, and puts it back. The copy holds real results: never print a value from it. After a run cut short, run it again: it undoes first.
+- **The player's live app**: `docs/running-live.md`. It is theirs: an agent that runs `scripts/live/` sets all four place variables in `scripts/live/live.py` to throwaway ones.
 
 <!-- starter:begin -->
 ## Agent docs

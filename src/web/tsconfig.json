@@ -1,0 +1,34 @@
+// The page's TypeScript and Angular compiler settings: `ng build` compiles with
+// them, and `pnpm typecheck` checks the page (templates included) with ngc.
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "preserve",
+    "moduleResolution": "bundler",
+    "lib": ["ES2024", "DOM", "DOM.Iterable"],
+    "strict": true,
+    "noImplicitOverride": true,
+    "noImplicitReturns": true,
+    "noFallthroughCasesInSwitch": true,
+    "isolatedModules": true,
+    "verbatimModuleSyntax": true,
+    "erasableSyntaxOnly": true,
+    "allowImportingTsExtensions": true,
+    // ng build emits, and needs this beside allowImportingTsExtensions; the bundler
+    // resolves the .ts imports either way. noEmit keeps `ngc` (typecheck) from writing.
+    "rewriteRelativeImportExtensions": true,
+    "experimentalDecorators": true,
+    "importHelpers": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    // The page imports the server's types (ResultsAnswer, ErrorBody), and the server's
+    // files are typed against Node's.
+    "types": ["node"]
+  },
+  "angularCompilerOptions": {
+    "strictTemplates": true,
+    "strictInjectionParameters": true,
+    "strictInputAccessModifiers": true
+  },
+  "files": ["main.ts"]
+}
