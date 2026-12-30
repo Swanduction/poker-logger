@@ -855,8 +855,8 @@ describe('What to fix', () => {
     [what, act, says, call] as const;
 
   it.each([
-    fault('the sheet is not shared with the account', (s) => s.failNext('read', 403), 'Share it, as Editor'),
-    fault('there is no such sheet', (s) => s.failNext('read', 404), 'POKER_LOGGER_SHEET_ID'),
+    fault('the sheet is not shared with the account', (s) => s.failNext('read', 403), "can't open the sheet any more. Pick it again"),
+    fault('there is no such sheet', (s) => s.failNext('read', 404), "can't open the sheet any more: Google finds none that it may use. Pick it again"),
     fault('Google refuses the key', (s) => s.failNext('sign-in', 400), 'POKER_LOGGER_GOOGLE_KEY_FILE'),
     fault('the Sessions tab is missing', (s) => (s.tabs[0]!.title = 'Other'), 'no tab named "Sessions + Summary"'),
     fault('the Transfers tab is missing', (s) => (s.tabs[2]!.title = 'Other'), 'no tab named "Withdrawals/Deposits"'),

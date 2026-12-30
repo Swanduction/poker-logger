@@ -90,7 +90,7 @@ test('The app can be installed: a manifest with a name, icons at 192 and 512 px,
   expect(res.status()).toBe(200);
   expect(res.headers()['content-type']).toContain('application/manifest+json');
   const manifest = await res.json();
-  expect(manifest).toMatchObject({ name: 'Poker Logger', display: 'standalone', start_url: '/' });
+  expect(manifest).toMatchObject({ name: 'Poker Logger', display: 'standalone', start_url: './' });
 
   for (const size of [192, 512]) {
     const icon = manifest.icons.find((i: { sizes: string }) => i.sizes === `${size}x${size}`);

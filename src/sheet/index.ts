@@ -145,12 +145,15 @@ export class SheetError extends Error {
   readonly failure: SheetFailure;
   /** Set when the outcome isn't only unknown but still open; null when nothing more can happen. */
   readonly mayLand: MayLand | null;
+  /** Whether the fault is the sheet's own, so that opening another one, or being let in again, may help. */
+  readonly ofSheet: boolean;
 
   /** `message` says what went wrong, for the player; it never holds a secret. */
-  constructor(failure: SheetFailure, message: string, mayLand: MayLand | null = null) {
+  constructor(failure: SheetFailure, message: string, mayLand: MayLand | null = null, { ofSheet = false } = {}) {
     super(message);
     this.name = 'SheetError';
     this.failure = failure;
     this.mayLand = mayLand;
+    this.ofSheet = ofSheet;
   }
 }

@@ -92,7 +92,7 @@ export class ReadRefused extends SheetError {
   readonly reason: string;
 
   constructor(answer: Answer) {
-    super('did-not-happen', refusal(answer.status));
+    super('did-not-happen', refusal(answer.status), null, { ofSheet: [400, 403, 404].includes(answer.status) });
     this.status = answer.status;
     this.reason = reasonIn(answer.body);
   }

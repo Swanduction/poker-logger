@@ -1,8 +1,9 @@
 // What the page keeps on the phone, in one IndexedDB database: the tries to save
-// (tries.ts) and the last figures loaded (kept-figures.ts). IndexedDB rather than
-// localStorage, because its transactions hold between two open pages.
+// (tries.ts), the last figures loaded (kept-figures.ts), the sign-in and the picked sheet
+// (sign-in.ts), and the order of saves (#24). IndexedDB rather than localStorage, because its
+// transactions hold between two open pages.
 
-const STORES = ['tries', 'figures'] as const;
+const STORES = ['tries', 'figures', 'sign-in', 'save-order'] as const;
 
 let opened: Promise<IDBDatabase> | null = null;
 
@@ -11,9 +12,11 @@ function open(): Promise<IDBDatabase> {
   const opening = new Promise<IDBDatabase>((resolve, reject) => {
     // Raise the version only with a change of stores. An older build can't open a newer
     // database, and scripts/live/update may put an older build back.
-    const asked = indexedDB.open('poker-logger', 1);
+    const asked = indexedDB.open('poker-logger', 2);
     asked.onupgradeneeded = () => {
-      for (const name of STORES) asked.result.createObjectStore(name);
+      for (const name of STORES) {
+        if (!asked.result.objectStoreNames.contains(name)) asked.result.createObjectStore(name);
+      }
     };
     asked.onsuccess = () => {
       const db = asked.result;

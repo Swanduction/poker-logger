@@ -26,6 +26,13 @@
               "budgets": [{ "type": "initial", "maximumWarning": "500kB", "maximumError": "1MB" }],
               "outputHashing": "all"
             },
+            "live": {
+              "browser": "src/web/live.ts",
+              "index": { "input": "src/web/live.html", "output": "index.html" },
+              "budgets": [{ "type": "initial", "maximumWarning": "500kB", "maximumError": "1MB" }],
+              "outputHashing": "all",
+              "optimization": { "scripts": true, "styles": { "minify": true, "inlineCritical": false }, "fonts": false }
+            },
             "development": {
               "optimization": false,
               "extractLicenses": false,

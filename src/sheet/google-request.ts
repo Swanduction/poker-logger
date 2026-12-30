@@ -90,9 +90,9 @@ export function refusal(status: number): string {
     case 401:
       return 'Google no longer accepts the sign-in. Try again.';
     case 403:
-      return "Google refused access to the sheet. Share it, as Editor, with the service account: its address is client_email in the key file. The Google Sheets API must also be on in the account's Google Cloud project.";
+      return "The app can't open the sheet any more. Pick it again. If that doesn't help, check that your Google account can edit it, and that the Google Sheets API is on in the app's Google Cloud project.";
     case 404:
-      return 'Google has no sheet with the ID in POKER_LOGGER_SHEET_ID. Check it against the address of the sheet.';
+      return "The app can't open the sheet any more: Google finds none that it may use. Pick it again.";
     case 429:
       return "Google's limit on requests per minute is used up. Try again in a minute.";
     default:

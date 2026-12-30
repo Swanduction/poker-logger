@@ -207,8 +207,10 @@ function tabNamed(tabs: GoogleTab[], tab: Tab): GoogleTab {
   return found;
 }
 
-const noTab = (tab: Tab) =>
-  new SheetError('did-not-happen', `The sheet has no tab named "${TABS[tab]}". Give the tab that name again.`);
+const noTab = (tab: Tab) => wrongSheet(`The sheet has no tab named "${TABS[tab]}". Give the tab that name again.`);
+
+/** The sheet lacks what every read needs: it was changed, or it isn't the player's poker sheet. */
+const wrongSheet = (message: string) => new SheetError('did-not-happen', message, null, { ofSheet: true });
 
 const idOf = (tab: GoogleTab): number => tab.properties.sheetId ?? 0;
 
@@ -237,8 +239,7 @@ function rawCell(cell: Cell | undefined): RawCell {
 function checkHeaders(tab: Tab, [headers = []]: RawRow[]): void {
   if (HEADERS[tab].every((header, i) => String(headers[i] ?? '').trim() === header)) return;
   const places = HEADERS[tab].map((header, i) => `"${header}" in column ${'ABC'[i]}`);
-  throw new SheetError(
-    'did-not-happen',
+  throw wrongSheet(
     `Row 1 of "${TABS[tab]}" must have ${places.slice(0, -1).join(', ')} and ${places.at(-1)}. Put the columns or their headers back.`,
   );
 }
@@ -248,17 +249,11 @@ function smoothingRate({ data = [] }: GoogleTab): number {
   const block = data.find((d) => d.startColumn === 9)?.rowData ?? [];
   const row = block.find(({ values }) => values?.[0]?.effectiveValue?.stringValue?.trim() === RATE_LABEL);
   if (!row) {
-    throw new SheetError(
-      'did-not-happen',
-      `"${TABS.sessions}" has no cell labelled "${RATE_LABEL}" in column J. Put the label back beside the rate.`,
-    );
+    throw wrongSheet(`"${TABS.sessions}" has no cell labelled "${RATE_LABEL}" in column J. Put the label back beside the rate.`);
   }
   const rate = row.values?.[1]?.effectiveValue?.numberValue;
   if (rate === undefined || !(rate > 0 && rate < 1)) {
-    throw new SheetError(
-      'did-not-happen',
-      `The cell beside "${RATE_LABEL}" in "${TABS.sessions}" must hold a number between 0 and 1.`,
-    );
+    throw wrongSheet(`The cell beside "${RATE_LABEL}" in "${TABS.sessions}" must hold a number between 0 and 1.`);
   }
   return rate;
 }

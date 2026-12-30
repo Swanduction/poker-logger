@@ -10,6 +10,7 @@
   "scripts": {
     "start": "ng build && exec node src/server/main.ts",
     "build": "ng build",
+    "build:live": "node scripts/build-live.ts",
     "typecheck": "tsc --noEmit && tsc -p src/sheet && ngc -p src/web/tsconfig.json",
     "lint": "oxlint --deny-warnings",
     "test": "vitest run",

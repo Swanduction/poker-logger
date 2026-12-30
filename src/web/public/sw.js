@@ -1,13 +1,15 @@
 // The service worker: opens the app's own page from the phone when the PC can't be reached.
 // It keeps the page and the files that page names, and nothing else. It never touches
-// /api: figures come from the server, or from the page's own copies with their date.
+// /api, nor any other site: figures come from the sheet, or from the page's own copies with
+// their date, and Google's scripts are always asked of Google.
 //
 // The page is always asked of the server first, so an update of the live app is used the
 // next time it is opened. A page and its files are kept as one: the page is stored last,
 // once every file it names is there, so what is kept can always start.
 
 const CACHE = 'poker-logger-app';
-const PAGE = '/';
+/** The page's path, whatever folder the app is published in. */
+const PAGE = new URL('./', location.href).pathname;
 /** How long the server may take to answer for the page before the kept one opens. */
 const PAGE_LIMIT_MS = 5000;
 /** How long a new page's files may then take, on a bad signal, before the kept one opens instead. */
@@ -28,7 +30,7 @@ self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim(
 self.addEventListener('fetch', (event) => {
   const { request } = event;
   const { origin, pathname } = new URL(request.url);
-  if (request.method !== 'GET' || origin !== location.origin || pathname.startsWith('/api')) return;
+  if (request.method !== 'GET' || origin !== location.origin || pathname.startsWith(`${PAGE}api`)) return;
   if (request.mode === 'navigate') {
     if (pathname === PAGE) event.respondWith(openPage(event));
   } else {
@@ -98,7 +100,7 @@ function keep(page) {
 /** The app's own files that a page names, by path. */
 function filesIn(html) {
   const paths = [...html.matchAll(/(?:src|href)="([^"]+)"/g)]
-    .map(([, address]) => new URL(address, location.origin))
+    .map(([, address]) => new URL(address, location.href))
     .filter(({ origin, pathname }) => origin === location.origin && pathname !== PAGE)
     .map(({ pathname }) => pathname);
   return [...new Set(paths)];

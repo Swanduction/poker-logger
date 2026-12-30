@@ -27,8 +27,9 @@ import {
   type WriteOptions,
 } from '../sheet/index.ts';
 import { isCalendarDate, rowRules } from '../sheet/rows.ts';
-import { calculateStats, inDateOrder, type Period } from '../stats/index.ts';
-import type { AddBody, EditBody, ErrorBody, ErrorKind, ForSheet, OneSend, ResultsAnswer } from './answers.ts';
+import { answerFor } from '../stats/answer.ts';
+import type { Period } from '../stats/index.ts';
+import type { AddBody, EditBody, ErrorBody, ErrorKind, ForSheet, OneSend } from './answers.ts';
 import { eachOnce, inTurn } from './writes.ts';
 
 export interface ApiOptions {
@@ -73,15 +74,7 @@ export function createApi({ sheet, now }: ApiOptions): Hono {
 
   api.get('/results', async (c) => {
     const period = readPeriod(c.req.query('from'), c.req.query('to'));
-    const { smoothingRate, ...contents } = await sheet.read();
-    const sessions = inDateOrder(contents.sessions);
-    const answer: ResultsAnswer = {
-      ...contents,
-      sessions,
-      stats: calculateStats({ ...contents, sessions, smoothingRate }, period),
-      madeUp,
-    };
-    return c.json(answer);
+    return c.json(answerFor(await sheet.read(), period, madeUp));
   });
 
   /** Lets an add or edit through only when it is for this sheet. */
