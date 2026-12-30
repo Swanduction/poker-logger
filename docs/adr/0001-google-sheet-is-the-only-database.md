@@ -1,6 +1,6 @@
 # The Google Sheet is the only database
 
-The player already keeps years of results in a Google Sheet, edits it by hand and wants to keep doing so. The app therefore stores nothing of its own on the server: it reads the typed values from the sheet, calculates every figure itself, and writes new rows complete with the sheet's formulas so that the sheet still works without the app. Decided in #1.
+The player already keeps years of results in a Google Sheet, edits it by hand and wants to keep doing so. The app therefore has no database of its own: it reads the typed values from the sheet, calculates every figure itself, and writes new rows complete with the sheet's formulas so that the sheet still works without the app. Decided in #1.
 
 ## Considered Options
 
@@ -12,3 +12,4 @@ The player already keeps years of results in a Google Sheet, edits it by hand an
 
 - The definitions exist twice, in the sheet and in the app, so tests compare them.
 - The app orders **Sessions** by date and the sheet's running columns follow row order, so the two can differ after a late entry.
+- What the app must note in the sheet is a **Marker**: Google's developer metadata, which takes no cell, row or column. It lets a save land only once and be asked about afterwards (#17). It holds nothing of the player's results, so losing one harms no record.

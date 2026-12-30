@@ -2,8 +2,7 @@
 // 403: who is asking, and, for a write, whether this app's own page sent it.
 //
 // Who is asking comes from the header Tailscale Serve sets. That is safe to trust only
-// because the server listens on 127.0.0.1 alone
-// (docs/adr/0002-hosted-on-the-players-pc-through-tailscale.md).
+// because the server listens on 127.0.0.1 alone.
 import type { RequestListener } from 'node:http';
 import type { MiddlewareHandler } from 'hono';
 

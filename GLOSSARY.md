@@ -44,7 +44,10 @@ An added **Session** or **Transfer** kept on the phone because the sheet isn't k
 One attempt to save an **Entry**, from the moment it is sent until it is known to be in the sheet or the player has seen to it. An added one's is the **Unsaved Entry**; a correction's is only word of it.
 
 **In doubt**:
-Of a **Try**: it may be in the sheet though no answer says so. The player reads "It may have been saved". It ends when the sheet has been searched for its values, or holds them. When another **Try** made that search and it found **Matching Rows**, an **Unsaved Entry** stays in doubt, since one of them may be its own.
+Of a **Try**: it may be in the sheet though no answer says so. The player reads "It may have been saved". It ends when its **Marker** is found, so it was saved, or is still missing once the **Try** can no longer reach the sheet, so it was not.
+
+**Marker**:
+An invisible note that a **Try** leaves in the sheet together with its row, different for every **Try**. The sheet takes each one only once, so a **Try** that arrives twice is saved once.
 
 **Matching Row**:
 A row that already holds exactly the values about to be added: the same date, hours and **Result** for a **Session**, or the same date and amount for a **Transfer**.
