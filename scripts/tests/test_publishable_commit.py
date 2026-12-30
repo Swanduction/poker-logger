@@ -152,6 +152,47 @@ class TheInput(PublishableCommit):
         self.checked(self.sha)
         self.assertPublishes(self.sha[:7], self.sha)
 
+    def test_a_shortened_commit_in_capitals_is_published(self):
+        # Digits alone have no capitals: commit until the first 8 hold a letter.
+        while self.sha[:8].isdigit():
+            self.sha = self.on_branch(f"after-{self.sha}", {**CAN_PUBLISH, "n.txt": self.sha})
+        self.checked(self.sha)
+        self.assertPublishes(self.sha[:8].upper(), self.sha)
+
+    def test_a_branch_named_like_a_shortened_commit_is_the_branch(self):
+        named = self.on_branch(self.sha[:8], {**CAN_PUBLISH, "named.txt": "\n"})
+        self.checked(self.sha)
+        self.checked(named)
+        self.assertPublishes(self.sha[:8], named)
+
+    def tag(self, name, *args):
+        """A tag of that name on origin, fetched."""
+        self.s.git("tag", *args)
+        self.s.git("push", "-q", "origin", f"refs/tags/{name}")
+        self.fetch()
+
+    def test_a_tag_named_like_a_commit_or_branch_is_never_what_is_published(self):
+        other = self.on_branch("PL-18", {**CAN_PUBLISH, "other.txt": "\n"})
+        self.checked(self.sha)
+        self.checked(other)
+        self.tag("deadbeef", "deadbeef", other)
+        self.tag(self.sha[:8], self.sha[:8], other)
+        self.tag("refs/remotes/origin/gone", "refs/remotes/origin/gone", other)
+        with self.subTest("like no commit"):
+            self.assertRefused("deadbeef", "no branch or commit")
+        with self.subTest("like another commit"):
+            self.assertPublishes(self.sha[:8], self.sha)
+        with self.subTest("like a branch that is gone"):
+            self.assertRefused("gone", "no branch or commit")
+
+    def test_the_sha_of_a_tag_itself_is_refused(self):
+        self.checked(self.sha)
+        self.tag("v1", "-a", "-m", "v1", "v1", self.sha)
+        tag = self.s.git("rev-parse", "refs/tags/v1")
+        for given in (tag, tag[:12]):
+            with self.subTest(given):
+                self.assertRefused(given, "no branch or commit")
+
     def test_an_earlier_commit_of_a_branch_is_published(self):
         self.checked(self.sha)
         self.s.git("checkout", "-q", "--detach", self.sha)

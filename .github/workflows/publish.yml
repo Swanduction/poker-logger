@@ -32,7 +32,7 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
-      actions: read # the commit's check runs
+      actions: read # whether the commit's check passed
     outputs:
       sha: ${{ steps.commit.outputs.sha }}
     steps:

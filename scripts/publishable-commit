@@ -45,13 +45,14 @@ def git(*args):
 
 
 def commit_named(given):
-    """The SHA of the commit the input names, on a branch of origin."""
-    sha = None
-    # git itself judges the name, so no `~1`, `..` or space gets past this.
-    if git("check-ref-format", BRANCHES + given) is not None:
-        sha = git("rev-parse", "--verify", "--quiet", f"{BRANCHES}{given}^{{commit}}")
+    """The SHA of the commit the input names, on a branch of origin: the tip of the
+    branch of that name, or else the one commit whose own SHA starts with it. Never
+    `rev-parse <name>`, which takes a tag of that name first."""
+    sha = git("show-ref", "--verify", "--hash", BRANCHES + given)
     if sha is None and re.fullmatch(r"[0-9a-fA-F]{7,40}", given):
-        sha = git("rev-parse", "--verify", "--quiet", f"{given}^{{commit}}")
+        objects = (git("rev-parse", f"--disambiguate={given.lower()}") or "").split()
+        commits = [o for o in objects if git("cat-file", "-t", o) == "commit"]
+        sha = commits[0] if len(commits) == 1 else None
     if sha is None:
         raise Refused(f"{json.dumps(given)} is no branch or commit of this repository. "
                       "(A commit only in a fork's pull request is not one of its own.)")
