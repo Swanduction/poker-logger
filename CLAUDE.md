@@ -5,10 +5,10 @@
 - **What**: a private, phone-first web app where one player sees and logs their live poker results. The player's Google Sheet is the only database.
 - **Done looks like**: the player can do it on their phone in a few taps, the figures are right to the cent, and the sheet still works without the app.
 - **Layout**:
-  - `src/sheet/`: the only code that knows tabs, columns and Google. `index.ts` is its interface, `rows.ts` the rules for a readable row, of which the page and the server share the date check and the comparisons, `fake.ts` the in-memory sheet that development and tests use, `google.ts` the real one, `google-api.ts` Google's sign-in, time limits and failures.
+  - `src/sheet/`: the only code that knows tabs, columns and Google. `index.ts` is its interface, `rows.ts` the rules for a readable row, of which the page and the server share the date check and the comparisons, `fake.ts` the in-memory sheet that development and tests use, `google.ts` the real one, `google-api.ts` and `google-request.ts` Google's time limits, failures and **Markers**. It runs in a browser too: nothing of Node's.
   - `src/entries/`: what makes a Session or Transfer one that can be saved. The page and the server both check with it; rows already in the sheet follow the looser `src/sheet/rows.ts`.
   - `src/stats/`: every figure, pure. The page only formats them.
-  - `src/server/main.ts` is the only file that reads settings; `access.ts` decides who gets in; `answers.ts` holds the types the server and the page share; `writes.ts` does each save once, in turn, and never while an earlier one may still land.
+  - `src/server/main.ts` is the only file that reads settings; `access.ts` decides who gets in; `service-account.ts` signs in to Google; `answers.ts` holds the types the server and the page share; `writes.ts` does each save once, in turn, and never while an earlier one may still land.
   - `src/web/saves.ts` owns the open form and every save under way, so a save outlives its form. Its `#sheetFor` is the one rule of which sheet an entry is sent for; `on-screen.ts` tells it what the player was looking at. `tries.ts` is the one source of truth on what may be in the sheet, kept on the phone and shared by every open page.
   - `src/web/public/sw.js` opens the page without the PC; it never touches `/api`. `kept-figures.ts` keeps the last figures.
   - `tests/sheet-contract.ts` runs against every sheet implementation. `tests/harness.ts` (API tests) and `e2e/serve.ts` (browser tests) start the real server on a fake sheet.

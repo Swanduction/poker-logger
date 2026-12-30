@@ -5,12 +5,13 @@
 import { chromium } from '@playwright/test';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { ResultsAnswer } from '../../src/server/answers.ts';
-import { TABS } from '../../src/sheet/index.ts';
+import { newMarker, TABS } from '../../src/sheet/index.ts';
 import { cell } from '../google-cell.ts';
 import { LOGIN, serve } from '../harness.ts';
 import { runMain } from '../main-process.ts';
 import { describeSheetContract } from '../sheet-contract.ts';
 import { SHOWN } from './reporter.ts';
+import { createServiceAccount } from '../../src/server/service-account.ts';
 import { createGoogleSheet } from '../../src/sheet/google.ts';
 import { changes, EXTRA_TAB, openTestCopy, readTestSettings, SafeError, TEST_ENV_FILE, type Snapshot, type TestCopy } from './test-copy.ts';
 
@@ -160,6 +161,93 @@ describe('Nothing else changes', () => {
   });
 });
 
+describe('A save that the browser sends twice, its first answer lost', () => {
+  /** The app's sheet on the copy, with every write sent twice; only the repeat's answer is heard. */
+  function sentTwice() {
+    const statuses: number[] = [];
+    const sheet = createGoogleSheet({
+      sheetId: settings.sheetId,
+      tokens: createServiceAccount({ keyFile: settings.keyFile, fetch: copy.guarded }),
+      fetch: async (input, init) => {
+        const first = await copy.guarded(input, init);
+        if (init?.method !== 'POST') return first;
+        const repeat = await copy.guarded(input, init);
+        statuses.push(first.status, repeat.status);
+        return repeat;
+      },
+    });
+    return { sheet, statuses };
+  }
+
+  it('is told as added, with its row, and is there once: a Session', async () => {
+    const { sheet, statuses } = sentTwice();
+
+    const outcome = await sheet.addSession(session, { marker: newMarker() });
+
+    expect(statuses).toEqual([200, 400]);
+    expect(outcome).toEqual({ kind: 'added', added: { row: last.sessions + 1, ...session } });
+    expect(contents(await changed())).toEqual(cellsOf('sessions', last.sessions + 1, COLUMNS));
+  });
+
+  it('is told as added, with its row, and is there once: a Transfer', async () => {
+    const { sheet, statuses } = sentTwice();
+
+    const outcome = await sheet.addTransfer(transfer, { marker: newMarker() });
+
+    expect(statuses).toEqual([200, 400]);
+    expect(outcome).toEqual({ kind: 'added', added: { row: last.transfers + 1, ...transfer } });
+    expect(contents(await changed())).toEqual(cellsOf('transfers', last.transfers + 1, ['A', 'B']));
+  });
+
+  it('is told as edited: a Session and a Transfer', async () => {
+    const [row] = await copy.putRows('sessions', [['1999-01-05', 4.5, -123.45]]);
+    const [other] = await copy.putRows('transfers', [['1999-01-05', -300.5]]);
+    const { sheet, statuses } = sentTwice();
+    const [to, toOther] = [{ ...session, hours: 5 }, { ...transfer, amountCents: 100 }];
+
+    expect(await sheet.editSession(row!, session, to, { marker: newMarker() })).toEqual({ kind: 'edited', edited: { row, ...to } });
+    expect(await sheet.editTransfer(other!, transfer, toOther, { marker: newMarker() })).toEqual({ kind: 'edited', edited: { row: other, ...toOther } });
+
+    expect(statuses).toEqual([200, 400, 200, 400]);
+  });
+});
+
+it('A save that Google refuses for something else in it leaves no Marker', async () => {
+  const marker = newMarker();
+  const sheet = createGoogleSheet({
+    sheetId: settings.sheetId,
+    tokens: createServiceAccount({ keyFile: settings.keyFile, fetch: copy.guarded }),
+    fetch: (input, init) => {
+      if (init?.method !== 'POST') return copy.guarded(input, init);
+      const { requests, ...rest } = JSON.parse(String(init.body));
+      return copy.guarded(input, { ...init, body: JSON.stringify({ ...rest, requests: [...requests, { deleteSheet: { sheetId: 123_454_321 } }] }) });
+    },
+  });
+
+  await expect(sheet.addTransfer(transfer, { marker })).rejects.toMatchObject({ failure: 'did-not-happen' });
+
+  expect(await sheet.landed([marker])).toEqual([]);
+  expect(await changed()).toEqual([]);
+});
+
+it('A sheet with no Marker still answers which sheet it is, and leaves the rest out', async () => {
+  const parts: string[][] = [];
+  const sheet = createGoogleSheet({
+    sheetId: settings.sheetId,
+    tokens: createServiceAccount({ keyFile: settings.keyFile, fetch: copy.guarded }),
+    fetch: async (input, init) => {
+      const res = await copy.guarded(input, init);
+      parts.push(Object.keys((await res.clone().json()) as object));
+      return res;
+    },
+  });
+  expect(before.markers).toHaveLength(0);
+
+  expect(await sheet.landed([newMarker()])).toEqual([]);
+
+  expect(parts).toEqual([['spreadsheetId']]);
+});
+
 // The app's own code on an invented tab: on the way to Google and back, its fetch swaps
 // the names the app knows for this tab's.
 const TITLE = `${EXTRA_TAB} 1`;
@@ -168,7 +256,8 @@ const TABLE = 'PokerLoggerTestTable';
 function sheetOn(tab: keyof typeof TABS) {
   const statuses: number[] = [];
   const sheet = createGoogleSheet({
-    ...settings,
+    sheetId: settings.sheetId,
+    tokens: createServiceAccount({ keyFile: settings.keyFile, fetch: copy.guarded }),
     fetch: async (input, init) => {
       const url = new URL(String(input));
       if (url.hostname !== 'sheets.googleapis.com') return copy.guarded(url, init);

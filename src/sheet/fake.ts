@@ -7,6 +7,7 @@ import {
   type AddOptions,
   type AddOutcome,
   type EditOutcome,
+  type Marker,
   type ResultsSheet,
   type Session,
   type SheetContents,
@@ -63,6 +64,11 @@ export interface FakeSheet extends ResultsSheet {
    */
   leaveNextOpen(): { land(): void };
   /**
+   * Has the last request to write arrive once more, as when the browser repeats one by itself.
+   * Nobody hears what becomes of it.
+   */
+  repeatLastWrite(): void;
+  /**
    * Holds one call open: the next, or the next `on` that kind. A read is held with the
    * rows it will answer with already in hand; a write, after its checks and just before
    * it writes (one that writes nothing isn't held).
@@ -82,9 +88,11 @@ export function createFakeSheet(seed: FakeSeed = {}): FakeSheet {
     transfers: [...(seed.transfers ?? [])],
   };
   const smoothingRate = seed.smoothingRate ?? SMOOTHING_RATE;
+  const markers = new Set<Marker>();
   let writes = 0;
+  let lastWrite = () => {};
   const failures: { how: FakeFailure; on?: FakeCall }[] = [];
-  const leftOpen: { found(put: () => void): void; over: Promise<void> }[] = [];
+  const leftOpen: { found(arrive: () => void): void; over: Promise<void> }[] = [];
   const holds: { on?: FakeCall; reach(): void; released: Promise<void> }[] = [];
 
   /** The first control waiting for this kind of call, taken off the list. */
@@ -113,21 +121,30 @@ export function createFakeSheet(seed: FakeSeed = {}): FakeSheet {
     if (signal?.aborted) throw new SheetError('did-not-happen', 'The sheet did not answer in time.');
   }
 
-  /** The last step of every add and edit: writes, unless a test says otherwise. */
-  async function write(put: () => void, signal?: AbortSignal): Promise<void> {
+  /**
+   * The last step of every add and edit: writes, unless a test says otherwise or the Marker is
+   * already there.
+   */
+  async function write(put: () => void, { signal, marker, forget = [] }: WriteOptions): Promise<void> {
+    /** One arrival of the request: all of it, or nothing when its Marker is there. */
+    const arrive = () => {
+      if (marker !== undefined && markers.has(marker)) return;
+      put();
+      writes += 1;
+      if (marker !== undefined) markers.add(marker);
+      for (const each of forget) markers.delete(each);
+    };
     await holdHere('write');
     stopIfAborted(signal);
     failBefore('write');
+    lastWrite = arrive;
     const open = leftOpen.shift();
     if (open) {
-      open.found(put);
+      open.found(arrive);
       throw new SheetError('outcome-unknown', 'The sheet did not answer in time.', { over: open.over, until: performance.now() + 180_000 });
     }
     const unknown = take(failures, 'write');
-    if (unknown?.how !== 'unknown-and-not-written') {
-      put();
-      writes += 1;
-    }
+    if (unknown?.how !== 'unknown-and-not-written') arrive();
     if (unknown) throw new SheetError('outcome-unknown', 'The sheet did not answer in time.');
   }
 
@@ -146,18 +163,18 @@ export function createFakeSheet(seed: FakeSeed = {}): FakeSheet {
     tab: Tab,
     rules: RowRules<T>,
     value: T,
-    { addAnyway = false, signal }: AddOptions = {},
+    { addAnyway = false, ...how }: AddOptions = {},
   ): Promise<AddOutcome<T>> {
-    stopIfAborted(signal);
+    stopIfAborted(how.signal);
     const matches = addAnyway ? [] : readable(rules, tabs[tab], FIRST_ROW).filter((r) => rules.same(r, value));
     if (matches.length > 0) {
       failBefore('write');
       return { kind: 'matching', matches };
     }
-    let row = 0;
+    let row = endOf(tab) + FIRST_ROW;
     await write(() => {
       [row] = putRows(tab, [rules.write(value)]) as [number];
-    }, signal);
+    }, how);
     return { kind: 'added', added: { ...value, row } };
   }
 
@@ -167,17 +184,19 @@ export function createFakeSheet(seed: FakeSeed = {}): FakeSheet {
     row: number,
     expected: T,
     to: T,
-    { signal }: WriteOptions = {},
+    how: WriteOptions = {},
   ): Promise<EditOutcome<T>> {
-    stopIfAborted(signal);
+    stopIfAborted(how.signal);
     const now = readable(rules, tabs[tab], FIRST_ROW).find((r) => r.row === row) ?? null;
     if (now === null || !rules.same(now, expected)) {
       failBefore('write');
       return { kind: 'changed', now };
     }
+    // As Google's does, an edit that changes nothing writes nothing.
+    if (rules.same(expected, to)) return { kind: 'edited', edited: { ...to, row } };
     await write(() => {
       tabs[tab][row - FIRST_ROW] = rules.write(to);
-    }, signal);
+    }, how);
     return { kind: 'edited', edited: { ...to, row } };
   }
 
@@ -194,6 +213,12 @@ export function createFakeSheet(seed: FakeSeed = {}): FakeSheet {
     madeUp: true,
     async read() {
       const asItBegan = contents();
+      await holdHere('read');
+      failBefore('read');
+      return asItBegan;
+    },
+    async landed(asked) {
+      const asItBegan = asked.filter((marker) => markers.has(marker));
       await holdHere('read');
       failBefore('read');
       return asItBegan;
@@ -218,16 +243,16 @@ export function createFakeSheet(seed: FakeSeed = {}): FakeSheet {
     },
     leaveNextOpen() {
       const over = Promise.withResolvers<void>();
-      let put = () => {};
-      leftOpen.push({ found: (its) => (put = its), over: over.promise });
+      let arrive = () => {};
+      leftOpen.push({ found: (its) => (arrive = its), over: over.promise });
       return {
         land() {
-          put();
-          writes += 1;
+          arrive();
           over.resolve();
         },
       };
     },
+    repeatLastWrite: () => lastWrite(),
     holdNext(on) {
       const reached = Promise.withResolvers<void>();
       const released = Promise.withResolvers<void>();

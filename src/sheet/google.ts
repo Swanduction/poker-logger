@@ -8,9 +8,10 @@
 //
 // Another editor can still change the sheet in the moment between this module's read and
 // its write. A Session that extends the table is appended, so it can't land on somebody's
-// new row, and the answer to every add is checked for the values it wrote. A row filled in
-// place (a Transfer, an edit, a Session in a free row of the table) could overwrite what
-// was typed there in that moment: Google has no write that depends on what a cell holds.
+// new row, and the answer to every add is checked for the values it wrote, unless only its
+// Marker tells that it landed. A row filled in place (a Transfer, an edit, a Session in a
+// free row of the table) could overwrite what was typed there in that moment: Google has no
+// write that depends on what a cell holds.
 //
 // After a write with no answer that moment lasts until Google has applied it or given up,
 // some three minutes. The server lets no other add or edit begin meanwhile. A row that lands
@@ -84,7 +85,7 @@ export function createGoogleSheet(options: GoogleApiOptions): ResultsSheet {
     tab: Tab,
     rules: RowRules<T>,
     value: T,
-    { addAnyway = false, signal }: AddOptions = {},
+    { addAnyway = false, signal, marker, forget }: AddOptions = {},
   ): Promise<AddOutcome<T>> {
     const plan = await api.reading(async (get) => {
       const found =
@@ -105,8 +106,10 @@ export function createGoogleSheet(options: GoogleApiOptions): ResultsSheet {
     const columns = tab === 'sessions' ? `A${row}:C${row}` : `A${row}:B${row}`;
     const answer = (await api.write(
       { requests, includeSpreadsheetInResponse: true, responseRanges: [`'${TABS[tab]}'!${columns}`] },
-      new URLSearchParams({ fields: 'updatedSpreadsheet.sheets(properties.title,data.rowData.values.effectiveValue)' }),
-    )) as { updatedSpreadsheet?: { sheets?: GoogleTab[] } };
+      { query: new URLSearchParams({ fields: 'updatedSpreadsheet.sheets(properties.title,data.rowData.values.effectiveValue)' }), marker, forget },
+    )) as { updatedSpreadsheet?: { sheets?: GoogleTab[] } } | null;
+    // It landed, but the answer with the values is lost: they can't be checked.
+    if (answer === null) return { kind: 'added', added: { ...value, row } };
 
     const landed = answer.updatedSpreadsheet?.sheets?.find((s) => s.properties.title === TABS[tab]);
     const reading = rules.read(landed ? (typedRows(tab, landed)[0] ?? []) : []);
@@ -130,7 +133,7 @@ export function createGoogleSheet(options: GoogleApiOptions): ResultsSheet {
     row: number,
     expected: T,
     to: T,
-    { signal }: WriteOptions = {},
+    { signal, marker, forget }: WriteOptions = {},
   ): Promise<EditOutcome<T>> {
     const { sheetId, now } = await api.reading(async (get) => {
       // The whole column, not the one row: Google refuses a range past the tab's end.
@@ -144,12 +147,13 @@ export function createGoogleSheet(options: GoogleApiOptions): ResultsSheet {
     const requests = googleRow(will).flatMap((cell, column) =>
       will[column] === was[column] ? [] : [writeCells(sheetId, row, [cell], column)],
     );
-    if (requests.length > 0) await api.write({ requests });
+    if (requests.length > 0) await api.write({ requests }, { marker, forget });
     return { kind: 'edited', edited: { ...to, row } };
   }
 
   return {
     madeUp: false,
+    landed: api.landed,
     read: () =>
       api.reading(async (get) => {
         const tabs = await readTabs(

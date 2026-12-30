@@ -12,6 +12,7 @@ import type { ResultsSheet } from '../sheet/index.ts';
 import { MADE_UP } from '../sheet/made-up.ts';
 import type { Access } from './access.ts';
 import { startServer, type RunningServer } from './server.ts';
+import { createServiceAccount } from './service-account.ts';
 
 const DEFAULT_PORT = 4300;
 
@@ -108,8 +109,10 @@ function openSheet(kind: SheetKind, env: Environment): ResultsSheet {
   switch (kind) {
     case 'fake':
       return createFakeSheet(MADE_UP);
-    case 'google':
-      return createGoogleSheet(readGoogleSettings(env));
+    case 'google': {
+      const { sheetId, keyFile } = readGoogleSettings(env);
+      return createGoogleSheet({ sheetId, tokens: createServiceAccount({ keyFile }) });
+    }
   }
 }
 

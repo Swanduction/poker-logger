@@ -11,6 +11,14 @@ async function openFakeDriver(seed?: FakeSeed): Promise<SheetDriver> {
     sheet,
     putRows: async (tab, rows) => sheet.putRows(tab, rows),
     changeRow: async (tab, row, cells) => sheet.changeRow(tab, row, cells),
+    repeatLastWrite: async () => sheet.repeatLastWrite(),
+    // A Marker is kept apart from the rows, so all that matters is that the row is gone, or elsewhere.
+    deleteRow: async (tab, row) => sheet.changeRow(tab, row, [null, null, null]),
+    moveRowUp: async (tab, row) => {
+      const [above, moved] = sheet.rows(tab).slice(row - 3, row - 1);
+      sheet.changeRow(tab, row - 1, moved!);
+      sheet.changeRow(tab, row, above!);
+    },
     cleanUp: async () => {}, // each test has its own fake
   };
 }

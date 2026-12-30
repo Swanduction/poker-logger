@@ -54,7 +54,25 @@ export interface SheetContents {
   unreadableRows: UnreadableRow[];
 }
 
+/**
+ * An invisible note that a write leaves in the sheet together with its row: a whole number from
+ * 1 to 2,147,483,647, drawn afresh for each save (newMarker). The sheet takes each one only
+ * once, so a request that arrives twice is written once. It outlives its row.
+ */
+export type Marker = number;
+
+/** A Marker at random. Beside a thousand in the sheet, one in about two million is taken already. */
+export const newMarker = (): Marker => (crypto.getRandomValues(new Uint32Array(1))[0]! & 0x7fff_ffff) || 1;
+
 export interface WriteOptions {
+  /**
+   * The Marker to leave with the row, for this one call only: a second call with it writes
+   * nothing and is told as done, for an add with the row it would have had. Without one, a request that arrives twice can write twice, and
+   * a refusal is taken at its word.
+   */
+  marker?: Marker;
+  /** Markers to delete in the same write; one that isn't there is no matter. A call that writes nothing deletes none. */
+  forget?: readonly Marker[];
   /**
    * Once it aborts, nothing more is sent to be written, and a call that hasn't sent its write
    * rejects with `did-not-happen`. One that has goes on.
@@ -87,8 +105,8 @@ export type EditOutcome<T> =
  *
  * Every call settles, whatever the sheet does: the server makes writes wait their turn, so
  * one that never settled would block all the later ones. Google's settle within 16 seconds
- * for all the reading, sign-in included, and 15 more for a write. Only the fake can be held
- * open for longer, by a test.
+ * for all the reading, sign-in included, and 15 more for a write and any question about its
+ * Marker. Only the fake can be held open for longer, by a test.
  *
  * A write can still land after its call has settled: the SheetError says so (`mayLand`).
  * Until that is over, no other add or edit may be asked for: its check would miss what the
@@ -99,6 +117,8 @@ export interface ResultsSheet {
   /** True when the rows are invented, so the page can say so. */
   readonly madeUp: boolean;
   read(): Promise<SheetContents>;
+  /** Those of `markers` that are in the sheet: the writes that landed, whatever became of their rows. */
+  landed(markers: readonly Marker[]): Promise<Marker[]>;
   /** Adds a row after the last one, whatever its date, unless a matching row exists. */
   addSession(session: Session, options?: AddOptions): Promise<AddOutcome<Session>>;
   addTransfer(transfer: Transfer, options?: AddOptions): Promise<AddOutcome<Transfer>>;

@@ -8,6 +8,8 @@
 import { generateKeyPairSync } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { createServiceAccount } from '../src/server/service-account.ts';
+import type { TokenSource } from '../src/sheet/google-api.ts';
 import type { RawRow } from '../src/sheet/rows.ts';
 import { cell, type TypedCell } from './google-cell.ts';
 import { tempDir } from './temp-dir.ts';
@@ -39,7 +41,9 @@ export type StandInCall = 'sign-in' | 'read' | 'write';
  * it, no answer until it is cut off, or no answer even then. `slow` answers after so many
  * milliseconds, with `status` if given. `lands` is a write that Google applies after so many
  * milliseconds, whatever became of the request: it is never answered, or at once with a lost
- * connection or an HTTP status.
+ * connection or an HTTP status. `repeated` is a write that Google applied, but whose answer was
+ * lost, so that the browser sent it again: the repeat ends in this status, or in what Google
+ * says to it. `says` is a 200 with this as its JSON.
  */
 export type StandInFailure =
   | number
@@ -48,7 +52,9 @@ export type StandInFailure =
   | 'silent'
   | 'deaf'
   | { slow: number; status?: number }
-  | { lands: number; answer: 'never' | 'lost' | number };
+  | { lands: number; answer: 'never' | 'lost' | number }
+  | { repeated: number | 'as Google does' }
+  | { says: unknown };
 
 /** What is typed in the first `columns` cells of a row, or in all it has: a formula, a number or a text. */
 export const entered = (standIn: StandIn, tab: number, row: number, columns?: number): (string | number | null)[] => {
@@ -69,12 +75,16 @@ export interface StandIn {
   fetch: typeof fetch;
   title: string;
   tabs: StandInTab[];
+  /** The spreadsheet's developer metadata. */
+  metadata: { metadataId: number; metadataKey: string }[];
   /** Everything sent, in order. */
   sent: SentRequest[];
   /** Fails the next request of this kind; several for one kind are used in order. */
   failNext(call: StandInCall, how: StandInFailure): void;
   /** Runs once, just before the next write is applied: another editor at work. */
   beforeWrite(act: () => void): void;
+  /** Runs once, when the next write has been sent: to fail what is asked after it. */
+  onceWriteIsSent(act: () => void): void;
 }
 
 const formulas = (row: number) => [
@@ -126,6 +136,7 @@ export function createStandIn(sessions: RawRow[] = [['2025-01-03', 4, 200]], tra
   ];
   const failures: { call: StandInCall; how: StandInFailure }[] = [];
   let onWrite: (() => void) | undefined;
+  let onSent: (() => void) | undefined;
 
   const tabOf = (id: number | undefined): StandInTab => {
     const tab = tabs.find((t) => t.sheetId === (id ?? 0));
@@ -201,6 +212,21 @@ export function createStandIn(sessions: RawRow[] = [['2025-01-03', 4, 200]], tra
         if (tab.table && tab.table.range.endRowIndex! > r.range.startIndex) tab.table.range.endRowIndex! -= count;
         return;
       }
+      case 'moveDimension': {
+        const { cells } = tabOf(r.source.sheetId);
+        const { startIndex, endIndex } = r.source;
+        const moved = cells.splice(startIndex, endIndex - startIndex);
+        cells.splice(r.destinationIndex > startIndex ? r.destinationIndex - moved.length : r.destinationIndex, 0, ...moved);
+        return;
+      }
+      case 'createDeveloperMetadata':
+        standIn.metadata.push(r.developerMetadata);
+        return;
+      case 'deleteDeveloperMetadata': {
+        const { metadataId } = r.dataFilter.developerMetadataLookup;
+        standIn.metadata = standIn.metadata.filter((m) => m.metadataId !== metadataId);
+        return;
+      }
       case 'deleteSheet':
         tabs.splice(tabs.indexOf(tabOf(r.sheetId)), 1);
         return;
@@ -242,7 +268,12 @@ export function createStandIn(sessions: RawRow[] = [['2025-01-03', 4, 200]], tra
         },
       ];
     });
-    return { properties: { title: standIn.title }, sheets };
+    return {
+      spreadsheetId: SHEET_ID,
+      properties: { title: standIn.title },
+      sheets,
+      ...(standIn.metadata.length > 0 ? { developerMetadata: standIn.metadata } : {}),
+    };
   }
 
   const answer = (status: number, body: object) => new Response(JSON.stringify(body), { status });
@@ -256,17 +287,29 @@ export function createStandIn(sessions: RawRow[] = [['2025-01-03', 4, 200]], tra
     onWrite?.();
     onWrite = undefined;
     const update = JSON.parse(body);
+    // As Google does (proved on the test copy), it refuses the whole batch for an ID in use.
+    const ids = (update.requests as Record<string, any>[]).flatMap((r) => r.createDeveloperMetadata?.developerMetadata.metadataId ?? []);
+    if (ids.some((id) => standIn.metadata.some((m) => m.metadataId === id))) {
+      return answer(400, { error: { code: 400, message: 'developer metadata with that ID already exists' } });
+    }
     for (const request of update.requests) apply(request);
     return answer(200, update.includeSpreadsheetInResponse ? { updatedSpreadsheet: show(update.responseRanges) } : {});
   }
 
+  // As Google's refusals do, it quotes what must never reach the player.
+  const refusal = (status: number) => answer(status, { error: { code: status, message: `${ACCOUNT} may not open ${SHEET_ID}` } });
+
   const standIn: StandIn = {
     title: 'TEST made-up history',
     tabs,
+    metadata: [],
     sent: [],
     failNext: (call, how) => void failures.push({ call, how }),
     beforeWrite: (act) => {
       onWrite = act;
+    },
+    onceWriteIsSent: (act) => {
+      onSent = act;
     },
     async fetch(input, init) {
       const url = new URL(String(input));
@@ -280,9 +323,16 @@ export function createStandIn(sessions: RawRow[] = [['2025-01-03', 4, 200]], tra
       const planned = at < 0 ? undefined : failures.splice(at, 1)[0]!.how;
       const lands = typeof planned === 'object' && 'lands' in planned;
       if (lands) setTimeout(() => respond(call, url, body), planned.lands);
+      if (call === 'write') {
+        onSent?.();
+        onSent = undefined;
+      }
+      if (typeof planned === 'object' && 'says' in planned) return new Response(JSON.stringify(planned.says));
+      if (typeof planned === 'object' && 'repeated' in planned) {
+        respond(call, url, body);
+        return planned.repeated === 'as Google does' ? respond(call, url, body) : refusal(planned.repeated);
+      }
       const how = lands ? (planned.answer === 'never' ? 'deaf' : planned.answer) : planned;
-      // As Google's refusals do, it quotes what must never reach the player.
-      const refusal = (status: number) => answer(status, { error: { code: status, message: `${ACCOUNT} may not open ${SHEET_ID}` } });
       if (typeof how === 'number') return refusal(how);
       if (how === 'lost') throw new TypeError('fetch failed');
       if (how === 'lost-midway') {
@@ -320,3 +370,7 @@ export function madeUpKeyFile(): string {
   writeFileSync(file, JSON.stringify({ type: 'service_account', client_email: ACCOUNT, private_key: privateKey }));
   return file;
 }
+
+/** The sign-in as nobody's account, on the stand-in. */
+export const signInOn = (standIn: StandIn, keyFile = madeUpKeyFile()): TokenSource =>
+  createServiceAccount({ keyFile, fetch: standIn.fetch });

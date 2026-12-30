@@ -16,6 +16,7 @@ import {
   type Given,
 } from '../entries/index.ts';
 import {
+  newMarker,
   SheetError,
   type AddOptions,
   type AddOutcome,
@@ -117,7 +118,7 @@ export function createApi({ sheet, now }: ApiOptions): Hono {
       answerOnce<Given<AddBody<T>>>(c, async (body) => {
         requireThisSheet(body);
         const value = valid(body);
-        return takeTurn((signal) => kind.add(value, { addAnyway: body.addAnyway === true, signal }));
+        return takeTurn((signal) => kind.add(value, { addAnyway: body.addAnyway === true, signal, marker: newMarker() }));
       }),
     );
 
@@ -131,7 +132,7 @@ export function createApi({ sheet, now }: ApiOptions): Hono {
         // Only ever compared with the row, so values that make no sense just don't match.
         const expected = body.expected as T;
         const to = valid(body.to as Given<T>);
-        return takeTurn((signal) => edit(kind, row, expected, to, { signal }));
+        return takeTurn((signal) => edit(kind, row, expected, to, { signal, marker: newMarker() }));
       }),
     );
   }
