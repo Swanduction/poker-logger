@@ -193,7 +193,10 @@ export function createFakeSheet(seed: FakeSeed = {}): FakeSheet {
       return { kind: 'changed', now };
     }
     // As Google's does, an edit that changes nothing writes nothing.
-    if (rules.same(expected, to)) return { kind: 'edited', edited: { ...to, row } };
+    if (rules.same(expected, to)) {
+      failBefore('write');
+      return { kind: 'edited', edited: { ...to, row } };
+    }
     await write(() => {
       tabs[tab][row - FIRST_ROW] = rules.write(to);
     }, how);

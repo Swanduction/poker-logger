@@ -1,7 +1,7 @@
 // The fake sheet: the contract every ResultsSheet meets, then the controls only the
 // fake has, which tests use to change rows, fail calls and hold them open.
 import { describe, expect, it } from 'vitest';
-import { createFakeSheet, type FakeSeed } from '../src/sheet/fake.ts';
+import { createFakeSheet, type FakeSeed, type FakeSheet } from '../src/sheet/fake.ts';
 import { SheetError } from '../src/sheet/index.ts';
 import { describeSheetContract, type SheetDriver } from './sheet-contract.ts';
 
@@ -36,6 +36,7 @@ describeSheetContract('The fake sheet, with rows already there', () =>
 );
 
 const session = { date: '2025-01-05', hours: 4, resultCents: 100 };
+const transfer = { date: '2025-01-01', amountCents: 1000 };
 
 describe("The fake sheet's failures", () => {
   it('fails the next call as not having happened, once', async () => {
@@ -86,6 +87,45 @@ describe("The fake sheet's failures", () => {
     ).rejects.toMatchObject({ failure: 'outcome-unknown' });
 
     expect(sheet.rows('transfers')).toEqual([['2025-01-01', 20]]);
+  });
+
+  describe.each([
+    {
+      tab: 'sessions',
+      unchanged: (sheet: FakeSheet) => sheet.editSession(2, session, session),
+      change: (sheet: FakeSheet) => sheet.editSession(2, session, { ...session, resultCents: 200 }),
+      changed: ['2025-01-05', 4, 2],
+    },
+    {
+      tab: 'transfers',
+      unchanged: (sheet: FakeSheet) => sheet.editTransfer(2, transfer, transfer),
+      change: (sheet: FakeSheet) => sheet.editTransfer(2, transfer, { ...transfer, amountCents: 2000 }),
+      changed: ['2025-01-01', 20],
+    },
+  ] as const)('on an edit of $tab that changes nothing', ({ tab, unchanged, change, changed }) => {
+    const seed: FakeSeed = { sessions: [['2025-01-05', 4, 1]], transfers: [['2025-01-01', 10]] };
+
+    it.each([undefined, 'write'] as const)('fails it as not having happened, once (aimed at: %s)', async (on) => {
+      const sheet = createFakeSheet(seed);
+      sheet.failNext('did-not-happen', on);
+
+      await expect(unchanged(sheet)).rejects.toMatchObject({ failure: 'did-not-happen' });
+
+      expect(await unchanged(sheet)).toMatchObject({ kind: 'edited' });
+      expect(await change(sheet)).toMatchObject({ kind: 'edited' });
+      expect(sheet.rows(tab)).toEqual([changed]);
+    });
+
+    it('keeps an unknown outcome for the next write', async () => {
+      const sheet = createFakeSheet(seed);
+      sheet.failNext('unknown-and-written');
+
+      expect(await unchanged(sheet)).toMatchObject({ kind: 'edited' });
+      expect(sheet.writes).toBe(0);
+
+      await expect(change(sheet)).rejects.toMatchObject({ failure: 'outcome-unknown' });
+      expect(sheet.rows(tab)).toEqual([changed]);
+    });
   });
 
   it('can aim a failure at the next read, letting writes through', async () => {
