@@ -12,10 +12,12 @@
 // or with closePicker().
 //
 // Both are kept on the phone, for the next time the app is opened and for its other open pages.
-// Where the phone refuses to keep them, they last as long as the page.
+// Where the phone refuses to keep them, they last as long as the page. So they do where its
+// storage doesn't answer: the page waits a moment for it, and uses an answer that comes later,
+// except over what the player did or Google refused meanwhile.
 import { computed, Injectable, signal } from '@angular/core';
 import type { TokenSource } from '../sheet/google-api.ts';
-import { answerTo, inStore } from './database.ts';
+import { answerTo, inStore, inTime } from './database.ts';
 import { identityScript, pickerScript, type Picker, type PickerAnswer, type TokenAnswer } from './google-scripts.ts';
 import { GOOGLE } from './google-settings.ts';
 
@@ -60,14 +62,21 @@ export class SignIn {
   /** The script a tap came too early for. */
   readonly #tooEarlyFor = signal<'sign-in' | 'picker' | null>(null);
   readonly #unkept = signal<ReadonlySet<keyof Kept>>(new Set());
-  /** The last token Google refused, which the phone may still hold. */
-  #refused: string | null = null;
+  /** Whether the phone has ever said what it keeps. */
+  readonly #answered = signal(false);
+  /** The tokens Google refused, which the phone may still hold. */
+  readonly #refused = new Set<string>();
+  /** What this page got from the player and isn't on the phone, as far as is known: also what is on its way there. */
+  readonly #notThere = new Set<keyof Kept>();
   /** Whether the last window ended without a token, perhaps for the wrong account. */
   #endedBadly = false;
   #runsOut: ReturnType<typeof setTimeout> | undefined;
   readonly #otherPages = new BroadcastChannel('poker-logger: sign-in');
 
-  /** Whether the phone has been asked what it keeps: until then, nobody knows whether the player is signed in. */
+  /**
+   * Whether the phone has said what it keeps, or took too long to: until then, nobody knows
+   * whether the player is signed in.
+   */
   readonly known = this.#known.asReadonly();
   /** Whether there is a sign-in that will outlast a save. */
   readonly usable = computed(() => this.#lasts(this.#token(), this.#now()));
@@ -75,8 +84,8 @@ export class SignIn {
   readonly sheet = this.#sheet.asReadonly();
   /** Whether Google's picker is open, also one that shows nothing. */
   readonly picking = computed(() => this.#endPicker() !== null);
-  /** Whether the phone refused to keep the sign-in or the picked sheet. */
-  readonly unkept = computed(() => this.#unkept().size > 0);
+  /** Whether the phone doesn't keep the sign-in or the picked sheet, or has never said what it keeps. */
+  readonly unkept = computed(() => this.#unkept().size > 0 || (this.#known() && !this.#answered()));
   /** What the player should know about the way to Google, or null. */
   readonly message = computed(() => {
     if (this.#endWindow() !== null) return LEFT_OPEN;
@@ -88,7 +97,7 @@ export class SignIn {
     return state === 'loading' ? `${what} is still getting ready. Tap again in a moment.` : `${what} is ready. Tap again.`;
   });
 
-  /** Called when there is a sign-in or another sheet that no call of this page's gave: another page's, or a late one. */
+  /** Called when there is a sign-in or another sheet that no call of this page's gave: another page's, or a late one, from Google or the phone. */
   onChanged: () => void = () => {};
 
   constructor() {
@@ -104,12 +113,16 @@ export class SignIn {
 
   /**
    * Looks at the clock and at what the phone keeps, as when the player comes back to the app,
-   * and asks again for a script that failed.
+   * and asks again for a script that failed. What isn't on the phone yet, it is given again.
    */
   async refresh(): Promise<void> {
     if (this.#known()) this.#askAgain();
-    await this.#read();
+    const answered = await this.#read();
     this.#known.set(true);
+    if (!answered) return;
+    const [token, sheet] = [this.#token(), this.#sheet()];
+    if (this.#notThere.has('token') && token !== null) void this.#keep('token', token);
+    if (this.#notThere.has('sheet') && sheet !== null) void this.#keep('sheet', sheet);
   }
 
   /**
@@ -220,7 +233,7 @@ export class SignIn {
       return token.token;
     },
     refused: (token) => {
-      this.#refused = token;
+      this.#refused.add(token);
       if (this.#token()?.token === token) this.#token.set(null);
       void this.#forget(token);
     },
@@ -262,18 +275,35 @@ export class SignIn {
     if (token !== null) this.#runsOut = setTimeout(() => this.#now.set(Date.now()), token.until - EARLY_MS - Date.now());
   }
 
-  /** Takes over what the phone keeps, where that is newer than what this page has. */
-  async #read(): Promise<void> {
-    const kept = await inStore('sign-in', 'readonly', async (store) => ({
+  /**
+   * Takes over what the phone keeps, where that is newer than what this page has. Gives whether
+   * the phone answered in time. If it answers later, that is taken over then.
+   */
+  async #read(): Promise<boolean> {
+    const reading = inStore('sign-in', 'readonly', async (store) => ({
       token: await answerTo<Token | undefined>(store.get('token' satisfies keyof Kept)),
       sheet: await answerTo<string | undefined>(store.get('sheet' satisfies keyof Kept)),
-    })).catch(() => ({ token: undefined, sheet: undefined }));
-    const { token = null, sheet } = kept;
-    const newer = token !== null && token.token !== this.#refused && token.until > (this.#token()?.until ?? 0);
+    }))
+      .catch(() => ({ token: undefined, sheet: undefined }))
+      .then((kept) => this.#takeOver(kept));
+    if ((await inTime(reading)) !== undefined) return true;
+    void reading.then((changed) => {
+      if (changed) this.onChanged();
+    });
+    return false;
+  }
+
+  /** Gives whether that made a difference. */
+  #takeOver({ token, sheet }: Partial<Kept>): boolean {
+    const before = { usable: this.usable(), sheet: this.#sheet() };
+    this.#answered.set(true);
+    const newer = token !== undefined && !this.#refused.has(token.token) && token.until > (this.#token()?.until ?? 0);
+    if (newer) this.#noteKept('token', true);
     this.#use(newer ? token : this.#token());
-    if (sheet !== undefined && !this.#unkept().has('sheet')) this.#sheet.set(sheet);
-    if (this.usable()) this.#endWindow()?.(GIVEN_UP); // another page was quicker
-    if (token !== null && !this.#lasts(token, Date.now())) await this.#forget(token.token);
+    if (sheet !== undefined && !this.#notThere.has('sheet')) this.#sheet.set(sheet);
+    if (this.usable()) this.#endWindow()?.(GIVEN_UP); // another page was quicker, or the phone was slow
+    if (token !== undefined && !this.#lasts(token, Date.now())) void this.#forget(token.token);
+    return this.usable() !== before.usable || this.#sheet() !== before.sheet;
   }
 
   /** Another page has changed what the phone keeps. */
@@ -283,13 +313,29 @@ export class SignIn {
     if (this.usable() && (!before.usable || this.#sheet() !== before.sheet)) this.onChanged();
   }
 
+  /** Gives the phone something to keep. Where it lands only later, what has taken its place meanwhile stays. */
   async #keep<K extends keyof Kept>(key: K, value: Kept[K]): Promise<void> {
-    const kept = await inStore('sign-in', 'readwrite', (store) => answerTo(store.put(value, key))).then(
+    this.#notThere.add(key);
+    const current = () => (key === 'token' ? this.#token() : this.#sheet()) === value;
+    const note = (kept: boolean) => {
+      // Given again meanwhile, it may be there though this time it was refused or not answered.
+      if (!current() || !this.#notThere.has(key)) return;
+      this.#noteKept(key, kept);
+      if (kept) this.#otherPages.postMessage(null); // only that something changed: they read it themselves
+    };
+    const writing = inStore('sign-in', 'readwrite', async (store) => {
+      if (current()) await answerTo(store.put(value, key));
+    }).then(
       () => true,
       () => false,
     );
+    void writing.then(note);
+    if ((await inTime(writing)) === undefined) note(false);
+  }
+
+  #noteKept(key: keyof Kept, kept: boolean): void {
+    if (kept) this.#notThere.delete(key);
     this.#unkept.update((all) => new Set(kept ? [...all].filter((k) => k !== key) : [...all, key]));
-    if (kept) this.#otherPages.postMessage(null); // only that something changed: they read it themselves
   }
 
   /** Takes a token that is no use any more off the phone, unless a newer one is there. */

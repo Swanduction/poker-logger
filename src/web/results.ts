@@ -8,6 +8,7 @@
 import { computed, inject, Injectable, signal } from '@angular/core';
 import { ApiError, type ResultsAnswer } from './api.ts';
 import { formatMoment } from './format.ts';
+import { inTime } from './database.ts';
 import { forgetFigures, keepFigures, keptFigures } from './kept-figures.ts';
 import { choiceLabel, periodOf, sameChoice, todayOnPhone, type PeriodChoice } from './periods.ts';
 import { RESULTS_SOURCE } from './results-source.ts';
@@ -69,6 +70,8 @@ export class Results {
   #madeUpSince = 0;
   /** Whether a load is taking long enough that the figures on screen need a word about it. */
   readonly slow = signal(false);
+  /** Whether the phone hasn't said yet what it has kept for the chosen Period. */
+  readonly askingPhone = signal(false);
 
   constructor() {
     this.#otherPages.onmessage = () => this.#refuse();
@@ -126,11 +129,11 @@ export class Results {
     this.slow.set(false);
     if (!this.#source.ready()) {
       this.loading.set(false);
-      if (this.figures() === null) await this.#showKept(choice, replaced);
+      if (this.figures() === null) await this.#showKeptInTime(choice, replaced);
       return;
     }
     this.loading.set(true);
-    if (this.#source.opensWithKept && this.figures() === null) void this.#showKept(choice, replaced);
+    if (this.#source.opensWithKept && this.figures() === null) void this.#showKeptInTime(choice, replaced);
     const slow = setTimeout(() => this.slow.set(!replaced()), SLOW_MS);
     try {
       const answer = await this.#source.results(period, mine.signal);
@@ -155,7 +158,7 @@ export class Results {
       if (err.madeUp !== null) this.#isMadeUp(err.madeUp, Date.now());
       let ofOtherVersion = false;
       if ((err.unreachable || this.#source.opensWithKept) && this.figures() === null) {
-        ofOtherVersion = await this.#showKept(choice, replaced);
+        ofOtherVersion = await this.#showKeptInTime(choice, replaced);
         if (replaced()) return;
       }
       if (!this.#source.ready()) return; // the sign-in ran out on the way, which the page says itself
@@ -170,11 +173,22 @@ export class Results {
   }
 
   /**
+   * showKept(), but on the page without a server waited for no longer than the phone's
+   * storage may take. What it gives later is still shown.
+   */
+  async #showKeptInTime(choice: PeriodChoice, replaced: () => boolean): Promise<boolean> {
+    const showing = this.#showKept(choice, replaced);
+    return this.#source.opensWithKept ? ((await inTime(showing)) ?? false) : showing;
+  }
+
+  /**
    * Shows what the phone has kept for `choice`, unless a load was quicker. Gives whether it
    * holds figures for it that only another version of the app can show.
    */
   async #showKept(choice: PeriodChoice, replaced: () => boolean): Promise<boolean> {
+    this.askingPhone.set(true);
     const { chosen, newest, ofOtherVersion } = await keptFigures(choice);
+    if (!replaced()) this.askingPhone.set(false);
     if (replaced() || this.figures() !== null) return false;
     // Another page may have loaded them, from the other sheet, since this one last heard which it is.
     if (newest !== null && newest.loadedAt >= this.#madeUpSince) this.#isMadeUp(newest.answer.madeUp, newest.loadedAt);

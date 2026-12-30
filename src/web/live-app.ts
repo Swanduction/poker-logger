@@ -13,6 +13,9 @@ import { SheetResults } from './sheet-results.ts';
 import { SignIn } from './sign-in.ts';
 import { VIEWS, viewOf } from './views.ts';
 
+/** How long the page may show only its name. */
+const MOMENT_MS = 500;
+
 const viewInAddress = () => viewOf(location.hash.slice(1));
 
 @Component({
@@ -56,9 +59,12 @@ const viewInAddress = () => viewOf(location.hash.slice(1));
           }
         </div>
       }
+      @if (!signIn.known() && longWait()) {
+        <p class="muted" role="status">Looking for your sign-in on this phone…</p>
+      }
       @if (signIn.unkept()) {
         <p class="muted" role="status">
-          This phone would not keep your sign-in or your sheet. The app works until you close it, and asks again the next time.
+          This phone’s storage isn’t working, so it may not keep your sign-in or your sheet. The app works until you close it, and asks again the next time.
         </p>
       }
       @if (signIn.sheet() !== null) {
@@ -109,16 +115,20 @@ export class LiveApp {
   });
   readonly #ranOut = computed(() => {
     const shown = this.#shown();
-    return `Your Google sign-in has run out. ${
-      shown === null
-        ? `${this.view().followsPeriod ? choiceLabel(this.results.chosen()) : this.view().label} was never loaded on this phone, so there is nothing to show for it.`
-        : `What is shown was loaded on ${formatMoment(shown.loadedAt)} and may be out of date.`
-    }`;
+    const RAN_OUT = 'Your Google sign-in has run out.';
+    if (shown !== null) return `${RAN_OUT} What is shown was loaded on ${formatMoment(shown.loadedAt)} and may be out of date.`;
+    const label = this.view().followsPeriod ? choiceLabel(this.results.chosen()) : this.view().label;
+    return this.results.askingPhone()
+      ? `${RAN_OUT} This phone hasn’t given what it kept of ${label} yet.`
+      : `${RAN_OUT} ${label} was never loaded on this phone, so there is nothing to show for it.`;
   });
+  /** Whether the page has been open for a moment, so that a wait needs a word. */
+  protected readonly longWait = signal(false);
 
   constructor() {
     this.signIn.onChanged = () => this.#loadIfPicked();
     void this.signIn.refresh().then(() => this.#loadIfPicked());
+    setTimeout(() => this.longWait.set(true), MOMENT_MS);
     afterNextRender(() => this.signIn.loadScripts());
   }
 
