@@ -13,9 +13,10 @@ import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, re
 import { createServer, type Server } from 'node:net';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { createGoogleApi } from '../../src/sheet/google-api.ts';
+import { createServiceAccount } from '../../src/server/service-account.ts';
+import { createGoogleApi, deleteMarker, MARKER_KEY } from '../../src/sheet/google-api.ts';
 import { createGoogleSheet } from '../../src/sheet/google.ts';
-import { TABS, type Tab } from '../../src/sheet/index.ts';
+import { newMarker, TABS, type Marker, type ResultsSheet, type Tab } from '../../src/sheet/index.ts';
 import type { RawRow } from '../../src/sheet/rows.ts';
 import { cell } from '../google-cell.ts';
 import type { SheetDriver } from '../sheet-contract.ts';
@@ -81,6 +82,8 @@ interface TabState {
 /** Everything typed, set or laid out in the whole spreadsheet, and nothing calculated. */
 export interface Snapshot {
   tabs: TabState[];
+  /** The app's Markers. No player sees them, so `changes` leaves them out; undoing takes out new ones. */
+  markers: Marker[];
 }
 
 /** One row as the sheet has it, from column A. */
@@ -95,6 +98,8 @@ export interface RowView {
 export interface TestCopy extends SheetDriver {
   /** The only way out to Google: refuses every address but the copy's and the sign-in's. */
   guarded: typeof fetch;
+  /** The app's sheet on the copy. A write that doesn't say which Marker it carries gets one. */
+  sheet: ResultsSheet;
   /** Sends these requests as one batchUpdate; every tab a test adds is titled EXTRA_TAB…. */
   write(requests: object[]): Promise<void>;
   snapshot(): Promise<Snapshot>;
@@ -148,7 +153,8 @@ export async function openTestCopy({
       }
       return send(input, init);
     };
-    const api = createGoogleApi({ sheetId, keyFile, fetch: guarded });
+    const tokens = createServiceAccount({ keyFile, fetch: guarded });
+    const api = createGoogleApi({ sheetId, tokens, fetch: guarded });
 
     const { properties } = (await api.reading((get) => get(new URLSearchParams({ fields: 'properties.title' })))) as {
       properties?: { title?: string };
@@ -163,7 +169,7 @@ export async function openTestCopy({
         await api.reading((get) =>
           get(
             new URLSearchParams({
-              fields: `sheets(properties(sheetId,title,gridProperties),tables,merges,charts,conditionalFormats,basicFilter,filterViews,protectedRanges,data.rowData.values(${CELL_FIELDS}))`,
+              fields: `developerMetadata(metadataId,metadataKey),sheets(properties(sheetId,title,gridProperties),tables,merges,charts,conditionalFormats,basicFilter,filterViews,protectedRanges,data.rowData.values(${CELL_FIELDS}))`,
             }),
           ),
         ),
@@ -173,7 +179,11 @@ export async function openTestCopy({
     };
     const undoTo = async (before: Snapshot): Promise<void> => {
       const now = await snapshot();
-      const extra = [...extraTabRequests(before, now), ...extraRowRequests(before, now)];
+      const extra = [
+        ...extraTabRequests(before, now),
+        ...extraRowRequests(before, now),
+        ...extraMarkers(before, now).map(deleteMarker),
+      ];
       if (extra.length > 0) await write(extra);
       const requests = undoRequests(before, await snapshot());
       if (requests.length > 0) await write(requests);
@@ -181,7 +191,7 @@ export async function openTestCopy({
     /** Undoes everything, and drops the record only once the copy is seen to be as it was. */
     const undoForGood = async (before: Snapshot): Promise<void> => {
       await undoTo(before);
-      const left = changes(before, await snapshot());
+      const left = leftovers(before, await snapshot());
       if (left.length > 0) {
         throw new SafeError(`the copy could NOT be put back as it was; still changed: ${left.join(', ')}. Undo record: ${recordFile}`);
       }
@@ -190,7 +200,7 @@ export async function openTestCopy({
 
     if (existsSync(recordFile)) {
       const before = readRecord(recordFile);
-      const left = changes(before, await snapshot());
+      const left = leftovers(before, await snapshot());
       log(`An earlier run was cut short and left ${left.length} changes; undoing them.`);
       await undoForGood(before);
       log(`Undone:  ${describe(before)}`);
@@ -198,6 +208,17 @@ export async function openTestCopy({
     const before = await snapshot();
     writeRecord(recordFile, before);
     log(`Before:  ${describe(before)}`);
+
+    /** Sends the sheet's last write once more. */
+    let resend: (() => Promise<Response>) | undefined;
+    const sheet = createGoogleSheet({
+      sheetId,
+      tokens,
+      fetch: (input, init) => {
+        if (init?.method === 'POST') resend = () => guarded(input, init);
+        return guarded(input, init);
+      },
+    });
 
     const typed = { sessions: 3, transfers: 2 } as const;
     const stateOf = (state: Snapshot, tab: Tab) => state.tabs.find((t) => t.title === TABS[tab])!;
@@ -211,7 +232,17 @@ export async function openTestCopy({
 
     return {
       guarded,
-      sheet: createGoogleSheet({ sheetId, keyFile, fetch: guarded }),
+      sheet: {
+        ...sheet,
+        addSession: (session, how) => sheet.addSession(session, { marker: newMarker(), ...how }),
+        addTransfer: (transfer, how) => sheet.addTransfer(transfer, { marker: newMarker(), ...how }),
+        editSession: (row, expected, to, how) => sheet.editSession(row, expected, to, { marker: newMarker(), ...how }),
+        editTransfer: (row, expected, to, how) => sheet.editTransfer(row, expected, to, { marker: newMarker(), ...how }),
+      },
+      async repeatLastWrite() {
+        if (!resend) throw new SafeError('the sheet has sent no write to repeat');
+        await (await resend()).text();
+      },
       async putRows(tab, rows) {
         const state = stateOf(await snapshot(), tab);
         const lastOf = (columns: string) =>
@@ -240,6 +271,14 @@ export async function openTestCopy({
       },
       async changeRow(tab, row, cells) {
         await write([typedCells(stateOf(before, tab).sheetId, row, cells)]);
+      },
+      async deleteRow(tab, row) {
+        const range = { sheetId: stateOf(before, tab).sheetId, dimension: 'ROWS', startIndex: row - 1, endIndex: row };
+        await write([{ deleteDimension: { range } }]);
+      },
+      async moveRowUp(tab, row) {
+        const source = { sheetId: stateOf(before, tab).sheetId, dimension: 'ROWS', startIndex: row - 1, endIndex: row };
+        await write([{ moveDimension: { source, destinationIndex: row - 2 } }]);
       },
       cleanUp: () => undoTo(before),
       write,
@@ -314,6 +353,14 @@ function changedCells(a: TabState, b: TabState): { at: string; contents: boolean
     .map((at) => ({ at, contents: !same(a.cells[at]?.userEnteredValue, b.cells[at]?.userEnteredValue) }));
 }
 
+const extraMarkers = (before: Snapshot, now: Snapshot): Marker[] => now.markers.filter((m) => !before.markers.includes(m));
+
+/** What still has to be undone: `changes`, and Markers, by their number only. */
+function leftovers(before: Snapshot, now: Snapshot): string[] {
+  const { length } = extraMarkers(before, now);
+  return [...changes(before, now), ...(length > 0 ? [`Markers: ${length}`] : [])];
+}
+
 /** The requests that take out tabs a test added; any other new tab is the player's. */
 const extraTabRequests = (before: Snapshot, now: Snapshot): object[] =>
   now.tabs
@@ -372,7 +419,12 @@ function toSnapshot(found: unknown): Snapshot {
     protectedRanges?: object[];
     data?: { rowData?: { values?: CellState[] }[] }[];
   }
-  const tabs = (found as { sheets: Found[] }).sheets.map(({ properties, tables = [], merges = [], charts = [], conditionalFormats = [], basicFilter, filterViews = [], protectedRanges = [], data }) => {
+  const { sheets, developerMetadata = [] } = found as {
+    sheets: Found[];
+    developerMetadata?: { metadataId: number; metadataKey?: string }[];
+  };
+  const markers = developerMetadata.filter((m) => m.metadataKey === MARKER_KEY).map((m) => m.metadataId);
+  const tabs = sheets.map(({ properties, tables = [], merges = [], charts = [], conditionalFormats = [], basicFilter, filterViews = [], protectedRanges = [], data }) => {
     const cells: Record<string, CellState> = {};
     (data?.[0]?.rowData ?? []).forEach(({ values = [] }, row) =>
       values.forEach((c, column) => {
@@ -382,7 +434,7 @@ function toSnapshot(found: unknown): Snapshot {
     );
     return { sheetId: properties.sheetId ?? 0, title: properties.title, grid: properties.gridProperties, tables, merges, charts, conditionalFormats, filters: [...(basicFilter ? [basicFilter] : []), ...filterViews], protectedRanges, cells };
   });
-  return { tabs };
+  return { tabs, markers };
 }
 
 /** Row counts and a hash of everything typed, formulas included. */
@@ -427,7 +479,8 @@ function writeRecord(file: string, snapshot: Snapshot): void {
 function readRecord(file: string): Snapshot {
   try {
     const record = JSON.parse(readFileSync(file, 'utf8')) as Partial<Snapshot>;
-    if (Array.isArray(record.tabs)) return record as Snapshot;
+    // A record from before there were Markers has none.
+    if (Array.isArray(record.tabs)) return { markers: [], ...record } as Snapshot;
   } catch {
     // Said below. The parser's own message would quote the record.
   }

@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApi } from '../src/server/api.ts';
 import type { ErrorBody } from '../src/server/answers.ts';
 import { createGoogleSheet } from '../src/sheet/google.ts';
-import { createStandIn, entered, madeUpKeyFile, SHEET_ID, type StandIn, type StandInFailure } from './google-stand-in.ts';
+import { createStandIn, entered, SHEET_ID, signInOn, type StandIn, type StandInFailure } from './google-stand-in.ts';
 
 const SECOND = 1000;
 /** What the phone waits for an answer before it says that a save may have been saved. */
@@ -19,7 +19,7 @@ let api: ReturnType<typeof createApi>;
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date', 'performance'], now: new Date(2026, 11, 26, 12) });
   standIn = createStandIn([['2025-01-03', 4, 200]], [['2025-01-01', 1000]]);
-  api = createApi({ sheet: createGoogleSheet({ sheetId: SHEET_ID, keyFile: madeUpKeyFile(), fetch: standIn.fetch }), now: () => new Date() });
+  api = createApi({ sheet: createGoogleSheet({ sheetId: SHEET_ID, tokens: signInOn(standIn), fetch: standIn.fetch }), now: () => new Date() });
 });
 afterEach(() => vi.useRealTimers());
 

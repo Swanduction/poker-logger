@@ -1,14 +1,17 @@
-// The page's results: the Period the player chose, the last answers from the API, and what
-// went wrong. Every component that shows results reads them here. While the PC can't be
-// reached they are the last ones this phone loaded, and the page says so.
+// The page's results: the Period the player chose, the last answers from the sheet (through
+// whichever ResultsSource the page has), and what went wrong. Every component that shows
+// results reads them here. While none can be loaded they are the last ones this phone loaded,
+// and the page says so.
 //
 // The last load() wins: starting one drops whichever was on its way, so an older answer
 // can never replace a newer one.
-import { computed, Injectable, signal } from '@angular/core';
-import { api, ApiError, type ResultsAnswer } from './api.ts';
+import { computed, inject, Injectable, signal } from '@angular/core';
+import { ApiError, type ResultsAnswer } from './api.ts';
 import { formatMoment } from './format.ts';
+import { inTime } from './database.ts';
 import { forgetFigures, keepFigures, keptFigures } from './kept-figures.ts';
 import { choiceLabel, periodOf, sameChoice, todayOnPhone, type PeriodChoice } from './periods.ts';
+import { RESULTS_SOURCE } from './results-source.ts';
 
 /** An answer with the choice it was loaded for, so its label always matches its figures. */
 export interface Loaded {
@@ -16,6 +19,10 @@ export interface Loaded {
   answer: ResultsAnswer;
   /** When, by the phone's clock, in milliseconds. */
   loadedAt: number;
+  /** The ID of the sheet they are from, where the player picks it. */
+  sheet?: string;
+  /** Whether they come from what the phone kept, not from a load of this page's own. */
+  kept?: true;
 }
 
 /** How long a load may take before the page says that it is still checking, in milliseconds. */
@@ -34,6 +41,7 @@ interface Trouble {
 
 @Injectable({ providedIn: 'root' })
 export class Results {
+  readonly #source = inject(RESULTS_SOURCE);
   readonly #chosen = signal<PeriodChoice>({ kind: 'all-time' });
   readonly #last = signal<Loaded | null>(null);
   /** Figures kept on the phone for a Period, when an answer for another one is newer. */
@@ -43,6 +51,8 @@ export class Results {
   /** Whether something was saved that the answer on screen may not include. */
   readonly #savedSince = signal(false);
   #underWay: AbortController | null = null;
+  /** The sheet that the last load was of. */
+  #sheet: string | undefined;
   /** Tells every other open page that access was refused. */
   readonly #otherPages = new BroadcastChannel('poker-logger: refused');
 
@@ -60,6 +70,8 @@ export class Results {
   #madeUpSince = 0;
   /** Whether a load is taking long enough that the figures on screen need a word about it. */
   readonly slow = signal(false);
+  /** Whether the phone hasn't said yet what it has kept for the chosen Period. */
+  readonly askingPhone = signal(false);
 
   constructor() {
     this.#otherPages.onmessage = () => this.#refuse();
@@ -99,7 +111,7 @@ export class Results {
     return `${what} ${message} These were loaded on ${formatMoment(shown.loadedAt)} and may be out of date.`;
   }
 
-  /** Loads the chosen Period afresh, keeping its figures on screen meanwhile. */
+  /** Loads the chosen Period afresh, keeping its figures on screen meanwhile. Asks nothing while the source isn't ready. */
   async load(): Promise<void> {
     this.#underWay?.abort();
     const mine = new AbortController();
@@ -108,13 +120,25 @@ export class Results {
 
     const choice = this.#chosen();
     const period = periodOf(choice, todayOnPhone());
-    this.loading.set(true);
+    const sheet = this.#source.sheet();
+    if (sheet !== this.#sheet) {
+      // What is on screen, and what went wrong, was of another sheet.
+      this.#sheet = sheet;
+      for (const ofIt of [this.#last, this.#kept, this.#trouble]) ofIt.set(null);
+    }
     this.slow.set(false);
+    if (!this.#source.ready()) {
+      this.loading.set(false);
+      if (this.figures() === null) await this.#showKeptInTime(choice, replaced);
+      return;
+    }
+    this.loading.set(true);
+    if (this.#source.opensWithKept && this.figures() === null) void this.#showKeptInTime(choice, replaced);
     const slow = setTimeout(() => this.slow.set(!replaced()), SLOW_MS);
     try {
-      const answer = await api.results(period, mine.signal);
+      const answer = await this.#source.results(period, mine.signal);
       if (replaced()) return;
-      const loaded = { choice, answer, loadedAt: Date.now() };
+      const loaded: Loaded = { choice, answer, loadedAt: Date.now(), ...(sheet === undefined ? {} : { sheet }) };
       this.#isMadeUp(answer.madeUp, loaded.loadedAt);
       this.#last.set(loaded);
       this.#kept.set(null);
@@ -133,17 +157,11 @@ export class Results {
       }
       if (err.madeUp !== null) this.#isMadeUp(err.madeUp, Date.now());
       let ofOtherVersion = false;
-      if (err.unreachable && this.figures() === null) {
-        const found = await keptFigures(choice);
+      if ((err.unreachable || this.#source.opensWithKept) && this.figures() === null) {
+        ofOtherVersion = await this.#showKeptInTime(choice, replaced);
         if (replaced()) return;
-        const { chosen, newest } = found;
-        // Another page may have loaded them, from the other sheet, since this one last heard which it is.
-        if (newest !== null && newest.loadedAt >= this.#madeUpSince) this.#isMadeUp(newest.answer.madeUp, newest.loadedAt);
-        const ofThisSheet = (l: Loaded | null) => (l?.answer.madeUp === this.madeUp() ? l : null);
-        this.#kept.set(ofThisSheet(chosen));
-        if (this.#last() === null) this.#last.set(ofThisSheet(newest));
-        ofOtherVersion = found.ofOtherVersion;
       }
+      if (!this.#source.ready()) return; // the sign-in ran out on the way, which the page says itself
       this.#trouble.set({ kind: err.unreachable ? 'unreachable' : 'failed', message: err.message, choice, ofOtherVersion });
     } finally {
       clearTimeout(slow);
@@ -152,6 +170,33 @@ export class Results {
         this.slow.set(false);
       }
     }
+  }
+
+  /**
+   * showKept(), but on the page without a server waited for no longer than the phone's
+   * storage may take. What it gives later is still shown.
+   */
+  async #showKeptInTime(choice: PeriodChoice, replaced: () => boolean): Promise<boolean> {
+    const showing = this.#showKept(choice, replaced);
+    return this.#source.opensWithKept ? ((await inTime(showing)) ?? false) : showing;
+  }
+
+  /**
+   * Shows what the phone has kept for `choice`, unless a load was quicker. Gives whether it
+   * holds figures for it that only another version of the app can show.
+   */
+  async #showKept(choice: PeriodChoice, replaced: () => boolean): Promise<boolean> {
+    this.askingPhone.set(true);
+    const { chosen, newest, ofOtherVersion } = await keptFigures(choice);
+    if (!replaced()) this.askingPhone.set(false);
+    if (replaced() || this.figures() !== null) return false;
+    // Another page may have loaded them, from the other sheet, since this one last heard which it is.
+    if (newest !== null && newest.loadedAt >= this.#madeUpSince) this.#isMadeUp(newest.answer.madeUp, newest.loadedAt);
+    const ofThisSheet = (l: Loaded | null): Loaded | null =>
+      l !== null && l.answer.madeUp === this.madeUp() && l.sheet === this.#source.sheet() ? { ...l, kept: true } : null;
+    this.#kept.set(ofThisSheet(chosen));
+    if (this.#last() === null) this.#last.set(ofThisSheet(newest));
+    return ofOtherVersion;
   }
 
   /**

@@ -1,6 +1,8 @@
 // Bad signal: adds kept on the phone as Unsaved Entries until the player sees to them, and
 // the app opening with the last figures it loaded while the PC can't be reached. What the
 // page says of tries with equal values is e2e/doubts.spec.ts.
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import type { Locator, Page } from '@playwright/test';
 import { sidewaysOverflow } from './layout.ts';
 import { renamedScript, titled, withNextBuild } from './next-build.ts';
@@ -24,6 +26,7 @@ import {
   switchTo,
 } from './reading.ts';
 import { expect, test, type App } from './serve.ts';
+import { openUntilReplaced, troubleCache, WORKER, WORKER_BEFORE } from './silent-cache.ts';
 
 test.use({
   seed: {
@@ -1455,5 +1458,63 @@ test.describe('While the PC cannot be reached', () => {
     await expect(entry(page, LOST)).toContainText('Not saved:');
     await expect(alert(page).filter({ hasText: 'Access was refused' })).toBeVisible();
     await expect(page.locator('dl')).toHaveCount(0);
+  });
+});
+
+// Every case, for the published page: e2e/silent-cache.spec.ts.
+test.describe('With a browser cache that does not answer as it should', () => {
+  /** Serves the app with this service worker meanwhile. */
+  const withWorker = (app: App, worker: string, then: () => Promise<void>) =>
+    withNextBuild(
+      (index, dir) => {
+        writeFileSync(join(dir, 'sw.js'), worker);
+        return index;
+      },
+      async (build) => {
+        await app.stop();
+        await app.start({ pageDir: build });
+        await then();
+      },
+    );
+  const openAgain = async (page: Page) => {
+    await page.goto('about:blank');
+    await page.goto('/', { waitUntil: 'commit', timeout: 10_000 });
+    await expect(figure(page, 'Profit')).toHaveText('$300');
+  };
+
+  for (const cache of ['late', 'never', 'no body'] as const) {
+    test(`(${cache}), the app opens from the server, the next time too`, ({ page, app }) =>
+      withWorker(app, WORKER, async () => {
+        await start(page);
+        await installed(page);
+        await troubleCache(page, cache);
+        for (const _ of ['once', 'again']) {
+          const began = Date.now();
+          await openAgain(page);
+          expect(Date.now() - began).toBeLessThan(4000);
+        }
+      }));
+  }
+
+  test('(late), the kept page and its files open while the PC is silent', ({ page, app }) =>
+    withWorker(app, WORKER, async () => {
+      await start(page);
+      await installed(page);
+      await troubleCache(page, 'late');
+      app.leaveUnanswered(({ url }) => !new URL(url).pathname.startsWith('/api'));
+      await openAgain(page);
+    }));
+
+  test('(never), a new worker takes over from the one that phones had before', async ({ page, app }) => {
+    test.setTimeout(45_000);
+    await withWorker(app, WORKER_BEFORE, async () => {
+      await start(page);
+      await installed(page);
+      await troubleCache(page, 'never');
+    });
+    await withWorker(app, WORKER, async () => {
+      await openUntilReplaced(page, '/');
+      await openAgain(page);
+    });
   });
 });

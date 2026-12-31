@@ -80,6 +80,53 @@ describe('Undoing', () => {
     await copy.close();
   });
 
+  it('takes out the Markers a run left, and no metadata that is not the app\'s', async () => {
+    const standIn = createStandIn();
+    const theirs = { metadataId: 5, metadataKey: 'something else' };
+    const earlier = { metadataId: 6, metadataKey: 'poker-logger' };
+    standIn.metadata = [theirs, earlier];
+    const copy = await openTestCopy(options(standIn));
+
+    await copy.sheet.addSession(session);
+    await copy.sheet.addTransfer({ date: '2025-01-05', amountCents: 100 }, { marker: 41 });
+    expect(standIn.metadata).toHaveLength(4);
+    await copy.cleanUp();
+
+    expect(standIn.metadata).toEqual([theirs, earlier]);
+    await copy.close();
+  });
+
+  it('takes out the Markers of a run that was cut short', async () => {
+    const standIn = createStandIn();
+    const given = options(standIn);
+    const cutShort = await openTestCopy(given);
+    await cutShort.sheet.addSession(session);
+    standIn.failNext('write', 403);
+    await expect(cutShort.close()).rejects.toThrow();
+    expect(standIn.metadata).toHaveLength(1);
+
+    const next = await openTestCopy(given);
+
+    expect(standIn.metadata).toEqual([]);
+    await next.close();
+  });
+
+  it('keeps the record while a Marker is still there, and says how many, not which', async () => {
+    const standIn = createStandIn();
+    const given = options(standIn);
+    const copy = await openTestCopy(given);
+    await copy.sheet.addSession(session, { marker: 1234567 });
+    // Google says yes to deleting it, and doesn't.
+    const [left] = standIn.metadata;
+    Object.defineProperty(standIn, 'metadata', { get: () => [left], set: () => {} });
+
+    const closing = copy.close();
+
+    await expect(closing).rejects.toThrow('still changed: Markers: 1.');
+    await expect(closing).rejects.not.toThrow('1234567');
+    expect(readdirSync(given.stateDir!).filter((f) => f.startsWith('undo-'))).toHaveLength(1);
+  });
+
   it('keeps a record only its owner can read, until the copy is seen to be as it was', async () => {
     const standIn = createStandIn();
     const given = options(standIn);

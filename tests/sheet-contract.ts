@@ -5,7 +5,7 @@
 // A sheet here may already hold rows, so every assertion is about the rows a test put or
 // added. Their dates are in 1999, long before any row a sheet would hold.
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { TABS, type InRow, type ResultsSheet, type Tab } from '../src/sheet/index.ts';
+import { newMarker, TABS, type InRow, type ResultsSheet, type Tab } from '../src/sheet/index.ts';
 import type { RawRow } from '../src/sheet/rows.ts';
 
 /** What the contract needs beyond ResultsSheet: a hand in the sheet itself. */
@@ -15,6 +15,12 @@ export interface SheetDriver {
   putRows(tab: Tab, rows: RawRow[]): Promise<number[]>;
   /** Overwrites a row's typed cells behind the app's back. */
   changeRow(tab: Tab, row: number, cells: RawRow): Promise<void>;
+  /** Has the last add or edit `sheet` wrote arrive once more, as when a browser repeats a request by itself. */
+  repeatLastWrite(): Promise<void>;
+  /** Takes a row out of the tab. */
+  deleteRow(tab: Tab, row: number): Promise<void>;
+  /** Swaps a row with the one above it. */
+  moveRowUp(tab: Tab, row: number): Promise<void>;
   /** Removes every row the test put or added, and undoes its changes. */
   cleanUp(): Promise<void>;
 }
@@ -310,6 +316,121 @@ export function describeSheetContract(name: string, openDriver: () => Promise<Sh
         const past = lastRow((await sheet.read()).sessions) + 50;
 
         expect(await sheet.editSession(past, session, newSession)).toEqual({ kind: 'changed', now: null });
+      });
+    });
+
+    describe('Markers', () => {
+      const session = { date: '1999-01-05', hours: 4.5, resultCents: 20000 };
+      const transfer = { date: '1999-01-05', amountCents: 20000 };
+      const madeIn1999 = <T extends { date: string }>(rows: T[]) => rows.filter((r) => r.date.startsWith('1999'));
+
+      it('one leaves a single row of an add that arrives twice, and without one there are two', async () => {
+        await sheet.addSession(session, { marker: newMarker() });
+        await driver.repeatLastWrite();
+        await sheet.addTransfer(transfer, { marker: newMarker() });
+        await driver.repeatLastWrite();
+
+        const { sessions, transfers } = await sheet.read();
+        expect(madeIn1999(sessions)).toMatchObject([session]);
+        expect(madeIn1999(transfers)).toMatchObject([transfer]);
+
+        // A Session, because Google appends one; a Transfer goes to the same cells both times.
+        await sheet.addSession({ ...session, hours: 9 }, { marker: undefined });
+        await driver.repeatLastWrite();
+        expect(madeIn1999((await sheet.read()).sessions).map((s) => s.hours)).toEqual([4.5, 9, 9]);
+      });
+
+      it('one has an edit that arrives twice written once, so what was typed since stays', async () => {
+        const [row] = await driver.putRows('sessions', [['1999-01-05', 4.5, 200]]);
+        const [other] = await driver.putRows('transfers', [['1999-01-05', 200]]);
+
+        await sheet.editSession(row!, session, { ...session, hours: 5 }, { marker: newMarker() });
+        await driver.changeRow('sessions', row!, ['1999-01-05', 6, 200]);
+        await driver.repeatLastWrite();
+        await sheet.editTransfer(other!, transfer, { ...transfer, amountCents: 5 }, { marker: newMarker() });
+        await driver.changeRow('transfers', other!, ['1999-01-05', 7]);
+        await driver.repeatLastWrite();
+
+        expect(await sessionsIn([row!])).toEqual([{ row, ...session, hours: 6 }]);
+        expect(await transfersIn([other!])).toEqual([{ row: other, ...transfer, amountCents: 700 }]);
+      });
+
+      it('one that is there already has a second call told as done, with nothing written', async () => {
+        const marker = newMarker();
+        await sheet.addSession(session, { marker });
+
+        const added = await sheet.addSession(session, { marker, addAnyway: true });
+        const [row] = await driver.putRows('transfers', [['1999-01-05', 200]]);
+        const edited = await sheet.editTransfer(row!, transfer, { ...transfer, amountCents: 5 }, { marker });
+
+        expect([added.kind, edited.kind]).toEqual(['added', 'edited']);
+        expect(madeIn1999((await sheet.read()).sessions)).toHaveLength(1);
+        expect(await transfersIn([row!])).toEqual([{ row, ...transfer }]);
+      });
+
+      it('are found exactly when they landed, also once their row was changed, moved or deleted', async () => {
+        const [changed, moved, deleted, never, unasked] = Array.from({ length: 5 }, newMarker) as [number, number, number, number, number];
+        const rowOf = async (hours: number, marker: number) => {
+          const outcome = await sheet.addSession({ ...session, hours }, { marker });
+          return outcome.kind === 'added' ? outcome.added.row : expect.fail('it should have been added');
+        };
+        const first = await rowOf(1, changed);
+        await rowOf(2, moved);
+        const third = await rowOf(3, deleted);
+        await sheet.addTransfer(transfer, { marker: unasked });
+        const asked = [never, deleted, moved, changed];
+        expect(await sheet.landed(asked)).toEqual([deleted, moved, changed]);
+
+        await driver.changeRow('sessions', first, ['1999-01-09', 9, 9]);
+        await driver.moveRowUp('sessions', first + 1);
+        await driver.deleteRow('sessions', third);
+
+        expect(madeIn1999((await sheet.read()).sessions).map((s) => s.hours)).toEqual([2, 9]);
+        expect(await sheet.landed(asked)).toEqual([deleted, moved, changed]);
+        expect(await sheet.landed([])).toEqual([]);
+      });
+
+      it('that a write is to forget go with it, and one that is not there does not stop it', async () => {
+        const [old, never, kept, latest] = Array.from({ length: 4 }, newMarker) as [number, number, number, number];
+        await sheet.addSession(session, { marker: old });
+        await sheet.addTransfer(transfer, { marker: kept });
+        const { sessions } = await sheet.read();
+        const { row } = sessions.at(-1)!;
+
+        const outcome = await sheet.editSession(row, session, { ...session, hours: 5 }, { marker: latest, forget: [never, old] });
+
+        expect(outcome).toEqual({ kind: 'edited', edited: { row, ...session, hours: 5 } });
+        expect(await sheet.landed([old, never, kept, latest])).toEqual([kept, latest]);
+
+        expect(await sheet.addTransfer({ ...transfer, amountCents: 5 }, { forget: [old, kept] })).toMatchObject({ kind: 'added' });
+        expect(await sheet.landed([old, kept, latest])).toEqual([latest]);
+      });
+
+      it('are not left by a call that writes nothing, nor forgotten by one', async () => {
+        const old = newMarker();
+        await sheet.addSession(session, { marker: old });
+        const marker = newMarker();
+        const how = { marker, forget: [old] };
+        const { row } = (await sheet.read()).sessions.at(-1)!;
+
+        expect(await sheet.addSession(session, how)).toMatchObject({ kind: 'matching' });
+        expect(await sheet.editSession(row, { ...session, hours: 9 }, session, how)).toMatchObject({ kind: 'changed' });
+        await expect(sheet.addSession({ ...session, hours: 8 }, { ...how, signal: AbortSignal.abort() })).rejects.toMatchObject({ failure: 'did-not-happen' });
+
+        expect(await sheet.landed([marker, old])).toEqual([old]);
+      });
+
+      it('are neither left nor forgotten by an edit that changes nothing', async () => {
+        const old = newMarker();
+        await sheet.addTransfer({ ...transfer, amountCents: 5 }, { marker: old });
+        const [row] = await driver.putRows('sessions', [['1999-01-05', 4.5, 200]]);
+        const [other] = await driver.putRows('transfers', [['1999-01-05', 200]]);
+        const [one, two] = [newMarker(), newMarker()];
+
+        expect(await sheet.editSession(row!, session, session, { marker: one, forget: [old] })).toEqual({ kind: 'edited', edited: { row, ...session } });
+        expect(await sheet.editTransfer(other!, transfer, transfer, { marker: two, forget: [old] })).toEqual({ kind: 'edited', edited: { row: other, ...transfer } });
+
+        expect(await sheet.landed([one, two, old])).toEqual([old]);
       });
     });
   });

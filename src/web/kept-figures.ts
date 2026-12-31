@@ -24,8 +24,8 @@ export async function keepFigures(loaded: Loaded): Promise<void> {
     await answerTo(store.put({ ...loaded, shape: SHAPE } satisfies Kept, keyOf(loaded.choice)));
     const all = await allKept(store);
     const tooMany = all.filter(({ choice }) => choice.kind === 'custom').slice(CUSTOM_KEPT);
-    // Made-up figures end with the switch to the player's own sheet.
-    const ofAnotherSheet = all.filter(({ answer }) => answer.madeUp !== loaded.answer.madeUp);
+    // Made-up figures end with the switch to the player's own sheet, and one sheet's with the pick of another.
+    const ofAnotherSheet = all.filter(({ answer, sheet }) => answer.madeUp !== loaded.answer.madeUp || sheet !== loaded.sheet);
     await Promise.all([...tooMany, ...ofAnotherSheet].map(({ choice }) => answerTo(store.delete(keyOf(choice)))));
   }).catch(() => {});
 }

@@ -24,6 +24,7 @@ body {
 /* The components' own elements wrap the blocks below; they lay out as blocks too. */
 app-root,
 period-picker,
+results-view,
 figures-view,
 trends-view,
 month-table,
@@ -110,6 +111,47 @@ button {
   border-radius: 0.5rem;
   padding: 0 1rem 1rem;
   margin-bottom: 1rem;
+}
+
+/* What the player has to do at Google before figures can load, and how that went. */
+.at-google {
+  max-width: 26rem;
+  margin: 0 auto 1rem;
+  padding: 1rem;
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+}
+.at-google .main-action {
+  width: 100%;
+}
+.at-google > :first-child {
+  margin-top: 0;
+}
+.at-google > :last-child {
+  margin-bottom: 0;
+}
+
+/* Over the page's header while Google's picker is open, whose own layers are at 1000 and 1001. */
+.picker-way-out {
+  position: fixed;
+  inset: 0 0 auto;
+  z-index: 1100;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.25rem var(--right) 0.25rem var(--left);
+  background: var(--page);
+  border-block: 1px solid var(--line);
+}
+/* Where the picker, 482 px high, leaves no room above it: below, with room to scroll all of it clear. */
+@media (max-height: 600px) {
+  .picker-way-out {
+    inset: auto 0 0;
+  }
+  body:has(.picker-way-out) {
+    min-height: 35rem;
+  }
 }
 
 /* The views' links, kept in reach while a long list scrolls. */

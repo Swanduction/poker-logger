@@ -4,6 +4,7 @@
 import { setTimeout as realTime } from 'node:timers/promises';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createGoogleSheet } from '../src/sheet/google.ts';
+import type { TokenSource } from '../src/sheet/google-api.ts';
 import { SheetError, type ResultsSheet } from '../src/sheet/index.ts';
 import { cell } from './google-cell.ts';
 import {
@@ -12,6 +13,7 @@ import {
   entered,
   madeUpKeyFile,
   SHEET_ID,
+  signInOn,
   type StandIn,
   type StandInCall,
   type StandInFailure,
@@ -26,7 +28,7 @@ const transfer = { date: '2025-01-05', amountCents: -30050 };
 const TYPED_FORMULAS = ['=C4/B4', '=E3*$K$17+D4', '=F3+C4', '=SUM($B$2:B4)', '=SUM($C$2:C4)/G4', '=COUNT($C$2:C4)'];
 
 function open(standIn: StandIn = createStandIn(), keyFile = madeUpKeyFile()): ResultsSheet {
-  return createGoogleSheet({ sheetId: SHEET_ID, keyFile, fetch: standIn.fetch });
+  return createGoogleSheet({ sheetId: SHEET_ID, tokens: signInOn(standIn, keyFile), fetch: standIn.fetch });
 }
 
 const sent = (standIn: StandIn, call: StandInCall) => standIn.sent.filter((s) => s.call === call);
@@ -121,7 +123,7 @@ describe('Adding', () => {
   it('sends the typed values, the formulas and the formats of a Session in one write', async () => {
     const standIn = twoSessions();
 
-    await open(standIn).addSession(session);
+    await open(standIn).addSession(session, { marker: 41 });
 
     const writes = sent(standIn, 'write');
     expect(writes).toHaveLength(1);
@@ -129,6 +131,7 @@ describe('Adding', () => {
       'appendCells',
       'copyPaste',
       'copyPaste',
+      'createDeveloperMetadata',
     ]);
     expect(entered(standIn, 0, 4)).toEqual([45662, 4.5, -123.45, ...TYPED_FORMULAS]);
     expect(standIn.tabs[0]!.table!.range.endRowIndex).toBe(4);
@@ -362,11 +365,11 @@ describe('Editing', () => {
     const standIn = createStandIn([['2025-01-03', 4, 200], ['2025-01-05', 4.5, -123.45]]);
     const formulas = entered(standIn, 0, 3).slice(3);
 
-    await open(standIn).editSession(3, session, { ...session, hours: 5 });
+    await open(standIn).editSession(3, session, { ...session, hours: 5 }, { marker: 41 });
 
     expect(entered(standIn, 0, 3)).toEqual([45662, 5, -123.45, ...formulas]);
     const { requests } = JSON.parse(sent(standIn, 'write')[0]!.body);
-    expect(requests).toHaveLength(1);
+    expect(requests.map((r: object) => Object.keys(r)[0])).toEqual(['updateCells', 'createDeveloperMetadata']);
     expect(requests[0].updateCells.fields).toBe('userEnteredValue'); // the formats stay
   });
 
@@ -401,8 +404,9 @@ describe('Failures', () => {
     addTransfer: (sheet) => sheet.addTransfer(transfer),
     editSession: (sheet) => sheet.editSession(2, { date: '2025-01-03', hours: 4, resultCents: 20000 }, session),
     editTransfer: (sheet) => sheet.editTransfer(2, { date: '2025-01-01', amountCents: 100000 }, transfer),
+    landed: (sheet) => sheet.landed([41]),
   };
-  const writing = Object.keys(calls).filter((c) => c !== 'read');
+  const writing = Object.keys(calls).filter((c) => c !== 'read' && c !== 'landed');
 
   /** Lets a call end on a clock the test controls; gives the error and the time it took. */
   async function onTheClock(standIn: StandIn, start: () => Promise<unknown>): Promise<{ err: SheetError; took: number }> {
@@ -423,6 +427,7 @@ describe('Failures', () => {
 
   describe.each(Object.keys(calls))('%s', (name) => {
     it.each<[StandInFailure, tries: number]>([
+      [401, 2],
       [403, 1],
       [429, 1],
       [503, 2],
@@ -454,7 +459,7 @@ describe('Failures', () => {
       expect(sent(standIn, 'write')).toEqual([]);
     });
 
-    it.each<StandInFailure>([503, 'lost', 'lost-midway', { slow: 7000 }])('goes on when one read ends in %o', async (how) => {
+    it.each<StandInFailure>([401, 503, 'lost', 'lost-midway', { slow: 7000 }])('goes on when one read ends in %o', async (how) => {
       const standIn = createStandIn();
       standIn.failNext('read', how);
       const slow = typeof how === 'object';
@@ -561,6 +566,250 @@ describe('Failures', () => {
   });
 });
 
+describe('A write that Google refuses', () => {
+  afterEach(() => vi.useRealTimers());
+
+  const was = { date: '2025-01-03', hours: 4, resultCents: 20000 };
+  const wasTransfer = { date: '2025-01-01', amountCents: 100000 };
+  /** Each write with a Marker, and what it is told when it is done. */
+  const writes = {
+    addSession: { call: (s: ResultsSheet) => s.addSession(session, { marker: 41 }), done: { kind: 'added', added: { row: 3, ...session } } },
+    addTransfer: { call: (s: ResultsSheet) => s.addTransfer(transfer, { marker: 41 }), done: { kind: 'added', added: { row: 3, ...transfer } } },
+    editSession: { call: (s: ResultsSheet) => s.editSession(2, was, session, { marker: 41 }), done: { kind: 'edited', edited: { row: 2, ...session } } },
+    editTransfer: { call: (s: ResultsSheet) => s.editTransfer(2, wasTransfer, transfer, { marker: 41 }), done: { kind: 'edited', edited: { row: 2, ...transfer } } },
+  };
+  /** What is typed in the two tabs' first rows. */
+  const typed = (standIn: StandIn) => [2, 3, 4].flatMap((row) => [entered(standIn, 0, row, 3), entered(standIn, 2, row, 2)]);
+
+  describe.each(Object.entries(writes))('%s', (_name, { call, done }) => {
+    it('because its Marker is in use is told as done: it had landed, and its answer was lost', async () => {
+      const [once, standIn] = [createStandIn(), createStandIn()];
+      await call(open(once));
+      standIn.failNext('write', { repeated: 'as Google does' });
+
+      expect(await call(open(standIn))).toEqual(done);
+
+      expect(typed(standIn)).toEqual(typed(once));
+      expect(standIn.metadata.map((m) => m.metadataId)).toEqual([41]);
+    });
+
+    it.each([400, 401, 403, 429])('with %s is told as done when its Marker is there', async (status) => {
+      const standIn = createStandIn();
+      standIn.failNext('write', { repeated: status });
+
+      expect(await call(open(standIn))).toEqual(done);
+
+      expect(sent(standIn, 'write')).toHaveLength(1);
+    });
+
+    it.each([400, 401, 403, 429])('with %s did not happen when its Marker is missing', async (status) => {
+      const standIn = createStandIn();
+      const before = typed(standIn);
+      standIn.failNext('write', status);
+
+      expect(await failure(call(open(standIn)))).toMatchObject({ failure: 'did-not-happen', mayLand: null });
+
+      expect(standIn.sent.map((s) => s.call).slice(-1)).toEqual(['read']);
+      expect(typed(standIn)).toEqual(before);
+      expect(standIn.metadata).toEqual([]);
+    });
+
+    it.each([400, 401, 403, 429])('with %s may still land when nobody can say whether its Marker is there', async (status) => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      const standIn = createStandIn();
+      standIn.failNext('write', { repeated: status });
+      standIn.onceWriteIsSent(() => standIn.failNext('read', 403));
+
+      const err = await failure(call(open(standIn)));
+
+      expect(err.failure).toBe('outcome-unknown');
+      await waitsUntil(err, 200_000);
+    });
+  });
+
+  /** What an answer to the question looks like when it says nothing about this sheet's Markers. */
+  const senseless: [string, unknown][] = [
+    ['{}', {}],
+    ['a list', []],
+    ['a number', 7],
+    ['another spreadsheet', { spreadsheetId: 'another', developerMetadata: [] }],
+    ['IDs as text', { spreadsheetId: SHEET_ID, developerMetadata: [{ metadataId: '41' }] }],
+    ['metadata without an ID', { spreadsheetId: SHEET_ID, developerMetadata: [{}] }],
+    ['metadata that is no list', { spreadsheetId: SHEET_ID, developerMetadata: {} }],
+    ['metadata that is null', { spreadsheetId: SHEET_ID, developerMetadata: null }],
+    ['a null in the list', { spreadsheetId: SHEET_ID, developerMetadata: [null] }],
+  ];
+
+  it.each(senseless)('may still land when the answer about its Marker is %s', async (_what, says) => {
+    const standIn = createStandIn();
+    standIn.failNext('write', { repeated: 400 });
+    standIn.onceWriteIsSent(() => standIn.failNext('read', { says }));
+
+    const err = await failure(writes.addSession.call(open(standIn)));
+
+    expect(err.failure).toBe('outcome-unknown');
+    expect(err.mayLand).not.toBeNull();
+  });
+
+  it.each(senseless)('the question by itself fails as a SheetError when the answer is %s', async (_what, says) => {
+    const standIn = createStandIn();
+    standIn.failNext('read', { says });
+
+    expect((await failure(open(standIn).landed([41]))).failure).toBe('did-not-happen');
+  });
+
+  describe.each([400, 401, 403, 404, 429])('with %s', (status) => {
+    it.each<[string, (s: StandIn) => void]>([
+      ['is refused with 403', (s) => s.failNext('read', 403)],
+      ['is refused with 429', (s) => s.failNext('read', 429)],
+      ['gets 401 twice', (s) => [401, 401].forEach((how) => s.failNext('read', how))],
+      ['gets 503 twice', (s) => [503, 503].forEach((how) => s.failNext('read', how))],
+      ['is lost twice', (s) => (['lost', 'lost'] as const).forEach((how) => s.failNext('read', how))],
+      ['gets no sense', (s) => s.failNext('read', { says: {} })],
+      ['finds no new token', (s) => (s.failNext('read', 401), s.failNext('sign-in', 400))],
+    ])('never says to try again, or that nothing was saved, when the question after it %s', async (_what, spoil) => {
+      const standIn = createStandIn();
+      standIn.failNext('write', { repeated: status });
+      standIn.onceWriteIsSent(() => spoil(standIn));
+
+      const err = await failure(writes.addSession.call(open(standIn)));
+
+      expect(err.failure).toBe('outcome-unknown');
+      expect(err.message).toBe(`Google Sheets answered with an error (${status}), and whether this was saved could not be checked.`);
+    });
+  });
+
+  /** Checks that the wait for `err`'s write ends `ms` from now, and no sooner. */
+  async function waitsUntil(err: SheetError, ms: number): Promise<void> {
+    let over = false;
+    void err.mayLand!.over.then(() => (over = true));
+    await vi.advanceTimersByTimeAsync(ms - 1);
+    expect(over).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(over).toBe(true);
+  }
+
+  it('with 401 may still land when there is no new token', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const standIn = createStandIn();
+    standIn.failNext('write', { repeated: 401 });
+    standIn.onceWriteIsSent(() => standIn.failNext('sign-in', 400));
+
+    const err = await failure(writes.addSession.call(open(standIn)));
+
+    expect(err.failure).toBe('outcome-unknown');
+    await waitsUntil(err, 200_000);
+  });
+
+  it.each<StandInFailure>(['silent', 'deaf'])('after 14 seconds is answered 1 second later when the question after it is %s, and may still land', async (how) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const standIn = createStandIn();
+    standIn.failNext('write', { slow: 14_000, status: 400 });
+    standIn.onceWriteIsSent(() => {
+      for (let i = 0; i < 3; i++) standIn.failNext('read', how);
+    });
+    let settled = false;
+    const ending = failure(writes.addSession.call(open(standIn))).finally(() => (settled = true));
+    while (sent(standIn, 'write').length === 0) await realTime(1);
+
+    await vi.advanceTimersByTimeAsync(14_000);
+    expect(sent(standIn, 'read')).toHaveLength(2); // its own, and the question
+    await vi.advanceTimersByTimeAsync(999);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+
+    const err = await ending;
+    expect(err.failure).toBe('outcome-unknown');
+    await waitsUntil(err, 185_000);
+    expect(sent(standIn, 'read')).toHaveLength(2);
+  });
+
+  it('only after its 15 seconds asks nothing, and is over at once', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const standIn = createStandIn();
+    standIn.failNext('write', { slow: 20_000, status: 400 });
+    const ending = failure(writes.addSession.call(open(standIn)));
+    while (sent(standIn, 'write').length === 0) await realTime(1);
+    await vi.advanceTimersByTimeAsync(15_000);
+
+    await waitsUntil(await ending, 5_000);
+
+    expect(sent(standIn, 'read')).toHaveLength(1);
+  });
+});
+
+describe('The source of tokens', () => {
+  /** Gives these tokens in turn, and then rejects; notes those refused. */
+  function giving(...tokens: string[]): TokenSource & { asked: number; refusals: string[] } {
+    const source = {
+      asked: 0,
+      refusals: [] as string[],
+      token: async () => tokens[source.asked++] ?? Promise.reject(new Error('Sign in to Google again.')),
+      refused: (token: string) => void source.refusals.push(token),
+    };
+    return source;
+  }
+  const openWith = (standIn: StandIn, tokens: TokenSource) => createGoogleSheet({ sheetId: SHEET_ID, tokens, fetch: standIn.fetch });
+
+  it.each<[string, (s: ResultsSheet) => Promise<unknown>]>([
+    ['read', (s) => s.read()],
+    ['add', (s) => s.addSession(session, { marker: 41 })],
+    ['question', (s) => s.landed([41])],
+  ])('that rejects ends a %s as not having happened, in its own words, with nothing sent', async (_what, call) => {
+    const standIn = createStandIn();
+    const tokens = giving();
+
+    const err = await failure(call(openWith(standIn, tokens)));
+
+    expect(err).toMatchObject({ failure: 'did-not-happen', message: 'Sign in to Google again.', mayLand: null });
+    expect(tokens.asked).toBe(1);
+    expect(standIn.sent).toEqual([]);
+  });
+
+  it('is told of a 401, and asked once more', async () => {
+    const standIn = createStandIn();
+    standIn.failNext('read', 401);
+    const tokens = giving('first', 'second', 'third');
+
+    await openWith(standIn, tokens).read();
+
+    expect([tokens.asked, tokens.refusals]).toEqual([2, ['first']]);
+  });
+
+  it('is not asked a third time when that one is refused too', async () => {
+    const standIn = createStandIn();
+    for (let i = 0; i < 3; i++) standIn.failNext('read', 401);
+    const tokens = giving('first', 'second', 'third');
+
+    expect((await failure(openWith(standIn, tokens).landed([41]))).failure).toBe('did-not-happen');
+
+    expect([tokens.asked, tokens.refusals]).toEqual([2, ['first', 'second']]);
+  });
+
+  it('that has no token after a 401 ends the call in its own words', async () => {
+    const standIn = createStandIn();
+    standIn.failNext('read', 401);
+
+    expect(await failure(openWith(standIn, giving('first')).read())).toMatchObject({ failure: 'did-not-happen', message: 'Sign in to Google again.' });
+  });
+});
+
+it('The old server leaves a Marker with every add and edit, each its own, and forgets none', async () => {
+  const standIn = createStandIn();
+  const server = await serve(open(standIn));
+  const was = { date: '2025-01-01', amountCents: 100000 };
+  const send = async (method: string, path: string, body: object) =>
+    (await server.request(method, `/api${path}`, { body: { ...body, madeUp: false } })).json();
+
+  expect(await send('POST', '/sessions', session)).toMatchObject({ kind: 'added' });
+  expect(await send('POST', '/transfers', transfer)).toMatchObject({ kind: 'added' });
+  expect(await send('PUT', '/transfers/2', { expected: was, to: { ...was, amountCents: 5 } })).toMatchObject({ kind: 'edited' });
+
+  const ids = standIn.metadata.map((m) => m.metadataId);
+  expect(new Set(ids).size).toBe(3);
+  expect(ids.every((id) => Number.isInteger(id) && id >= 1 && id <= 2_147_483_647)).toBe(true);
+});
+
 describe('Behind the server', () => {
   it('takes an add, and an edit that leaves a formula alone; one that changes nothing, or is stale, writes nothing', async () => {
     const standIn = createStandIn(undefined, [['2025-01-01', '=3-2']]);
@@ -606,8 +855,8 @@ describe('What to fix', () => {
     [what, act, says, call] as const;
 
   it.each([
-    fault('the sheet is not shared with the account', (s) => s.failNext('read', 403), 'Share it, as Editor'),
-    fault('there is no such sheet', (s) => s.failNext('read', 404), 'POKER_LOGGER_SHEET_ID'),
+    fault('the sheet is not shared with the account', (s) => s.failNext('read', 403), "can't open the sheet any more. Pick it again"),
+    fault('there is no such sheet', (s) => s.failNext('read', 404), "can't open the sheet any more: Google finds none that it may use. Pick it again"),
     fault('Google refuses the key', (s) => s.failNext('sign-in', 400), 'POKER_LOGGER_GOOGLE_KEY_FILE'),
     fault('the Sessions tab is missing', (s) => (s.tabs[0]!.title = 'Other'), 'no tab named "Sessions + Summary"'),
     fault('the Transfers tab is missing', (s) => (s.tabs[2]!.title = 'Other'), 'no tab named "Withdrawals/Deposits"'),

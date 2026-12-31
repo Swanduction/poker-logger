@@ -1,42 +1,25 @@
 // The page's frame: the header with Refresh, which view is open, the ways to add an Entry,
-// what to do when loading fails, and the heading that says which Period the figures are
-// for. What the results look like is each view's own.
+// and what to do when loading fails. What the results look like is results-view.ts's.
 //
 // The open view or form is in the address (#sessions, #add-session), so the phone's Back
 // button works.
 import { Component, computed, inject, signal } from '@angular/core';
 import { AddBar } from './add-bar.ts';
 import { EntryForm } from './entry-form.ts';
-import { FiguresView } from './figures-view.ts';
 import { formatMoment } from './format.ts';
-import { MonthTable } from './month-table.ts';
 import { PeriodPicker } from './period-picker.ts';
-import { choiceLabel, formatDates } from './periods.ts';
+import { ResultsView } from './results-view.ts';
 import { Results } from './results.ts';
 import { SaveNotices } from './save-notices.ts';
 import { Saves, viewBehind } from './saves.ts';
-import { SessionList } from './session-list.ts';
-import { TransferList } from './transfer-list.ts';
-import { TrendsView } from './trends-view.ts';
-
-/** The views, first screen first. Those that follow the Period show the picker. */
-const VIEWS = [
-  { id: 'figures', label: 'Figures', followsPeriod: true },
-  { id: 'trends', label: 'Trends', followsPeriod: true },
-  { id: 'months', label: 'Months', followsPeriod: true },
-  { id: 'sessions', label: 'Sessions', followsPeriod: false },
-  { id: 'transfers', label: 'Transfers', followsPeriod: false },
-] as const;
+import { VIEWS, viewOf } from './views.ts';
 
 /** A form's address gives the view behind it, for when that form can't be opened. */
-const viewInAddress = () => {
-  const id = viewBehind(location.hash) ?? location.hash.slice(1);
-  return VIEWS.find((view) => view.id === id) ?? VIEWS[0];
-};
+const viewInAddress = () => viewOf(viewBehind(location.hash) ?? location.hash.slice(1));
 
 @Component({
   selector: 'app-root',
-  imports: [AddBar, EntryForm, FiguresView, MonthTable, PeriodPicker, SaveNotices, SessionList, TransferList, TrendsView],
+  imports: [AddBar, EntryForm, PeriodPicker, ResultsView, SaveNotices],
   host: { '(window:hashchange)': 'openViewInAddress()' },
   template: `
     <header class="page-header">
@@ -81,38 +64,7 @@ const viewInAddress = () => {
         @if (checking(); as checking) {
           <p class="muted" role="status">{{ checking }}</p>
         }
-        @if (view().followsPeriod) {
-          @if (results.figures(); as figures) {
-            <section aria-labelledby="period-heading">
-              <h2 id="period-heading">{{ heading() }}</h2>
-              @if (dates(); as dates) {
-                <p class="muted dates">{{ dates }}</p>
-              }
-              @if (figures.answer.stats.sessionCount === 0) {
-                <p>No Sessions in this period</p>
-              }
-              @if (view().id === 'figures') {
-                <figures-view [stats]="figures.answer.stats" [unreadableRows]="figures.answer.unreadableRows" />
-              } @else if (figures.answer.stats.sessionCount > 0) {
-                @if (view().id === 'trends') {
-                  <trends-view [stats]="figures.answer.stats" />
-                } @else {
-                  <month-table [months]="figures.answer.stats.months" />
-                }
-              }
-            </section>
-          } @else if (results.loading()) {
-            <p class="muted" role="status">Loading…</p>
-          }
-        } @else if (results.lists()?.answer; as answer) {
-          @if (view().id === 'sessions') {
-            <session-list [sessions]="answer.sessions" />
-          } @else {
-            <transfer-list [transfers]="answer.transfers" />
-          }
-        } @else if (results.loading()) {
-          <p class="muted" role="status">Loading…</p>
-        }
+        <results-view [view]="view()" />
       }
     </main>
   `,
@@ -121,20 +73,7 @@ export class App {
   protected readonly results = inject(Results);
   protected readonly saves = inject(Saves);
   protected readonly views = VIEWS;
-  protected readonly view = signal<(typeof VIEWS)[number]>(viewInAddress());
-
-  /** Both are of the figures on screen, not of the Period chosen since. */
-  protected readonly heading = computed(() => {
-    const figures = this.results.figures();
-    return figures === null ? '' : choiceLabel(figures.choice);
-  });
-  /** The dates the figures cover, where the heading doesn't already say. */
-  protected readonly dates = computed(() => {
-    const figures = this.results.figures();
-    if (figures === null || figures.choice.kind === 'custom') return null;
-    const { from, to } = figures.answer.stats.period;
-    return from === null || to === null ? null : formatDates({ from, to });
-  });
+  protected readonly view = signal(viewInAddress());
 
   /** The answer that what is on screen comes from. */
   readonly #shown = computed(() => (this.view().followsPeriod ? this.results.figures() : this.results.lists()));

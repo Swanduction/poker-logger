@@ -1,0 +1,8 @@
+// The sheet module runs in a browser: `pnpm typecheck` also checks this folder with the DOM's
+// types and none of Node's, so that what only Node has is an error here.
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": { "types": [] },
+  "include": ["."],
+  "exclude": []
+}
